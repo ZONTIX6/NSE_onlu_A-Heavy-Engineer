@@ -1,0 +1,7 @@
+r
+h
+loadfile "build/basic_framework_ATYPE.hex"
+verifybin "build/basic_framework_ATYPE.bin", 0x08000000
+r
+g
+qc

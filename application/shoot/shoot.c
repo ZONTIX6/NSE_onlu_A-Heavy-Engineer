@@ -1,213 +1,237 @@
+/**
+ * @file shoot.c
+ * @brief RMUL 2027 重装可拆卸 42mm 发射应用
+ *        - CAN1 可拆段 3x M3508 (ID 5=左摩擦轮, 6=右摩擦轮, 7=拨弹)
+ *        - 与 Gimbal GM6020(ID 4) 共用 CAN1 0x1FF (Group 0) 唯一发送者, 不重复发包
+ *        - 移除原步兵 M2006、17mm 弹速分支与弹舱盖逻辑
+ */
+
 #include "shoot.h"
 #include "robot_def.h"
-
 #include "dji_motor.h"
 #include "message_center.h"
 #include "bsp_dwt.h"
 #include "general_def.h"
+#include <string.h>
 
-/* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
-static DJIMotorInstance *friction_l, *friction_r, *loader; // 拨盘电机
-// static servo_instance *lid; 需要增加弹舱盖
+static DJIMotorInstance *friction_l, *friction_r, *loader;
+static DJIMotorInstance *shoot_motors[3];
 
 static Publisher_t *shoot_pub;
-static Shoot_Ctrl_Cmd_s shoot_cmd_recv; // 来自cmd的发射控制信息
 static Subscriber_t *shoot_sub;
-static Shoot_Upload_Data_s shoot_feedback_data; // 来自cmd的发射控制信息
+static Shoot_Ctrl_Cmd_s shoot_cmd_recv;
+static Shoot_Upload_Data_s shoot_feedback_data;
 
-// dwt定时,计算冷却用
-static float hibernate_time = 0, dead_time = 0;
+static float hibernate_time_ms = 0.0f;
+static float dead_time_ms = 0.0f;
+static loader_mode_e last_load_mode = LOAD_STOP;
 
-void ShootInit()
+static void StopShootMotors(void)
 {
-    // 左摩擦轮
+    for (uint8_t i = 0; i < 3; ++i)
+    {
+        DJIMotorStop(shoot_motors[i]);
+    }
+}
+
+static void SetShootExpectedOnline(uint8_t expected)
+{
+    for (uint8_t i = 0; i < 3; ++i)
+    {
+        DJIMotorSetExpectedOnline(shoot_motors[i], expected);
+    }
+}
+
+void ShootInit(void)
+{
+    memset(&shoot_cmd_recv, 0, sizeof(shoot_cmd_recv));
+    memset(&shoot_feedback_data, 0, sizeof(shoot_feedback_data));
+    last_load_mode = LOAD_STOP;
+
+    /* 左右摩擦轮: CAN1 M3508 ID 5 / 6 */
     Motor_Init_Config_s friction_config = {
         .can_init_config = {
             .can_handle = &hcan1,
         },
         .controller_param_init_config = {
             .speed_PID = {
-                .Kp = 0, // 20
-                .Ki = 0, // 1
-                .Kd = 0,
+                .Kp = 8.0f,
+                .Ki = 0.5f,
+                .Kd = 0.0f,
                 .Improve = PID_Integral_Limit,
-                .IntegralLimit = 10000,
-                .MaxOut = 15000,
-            },
-            .current_PID = {
-                .Kp = 0, // 0.7
-                .Ki = 0, // 0.1
-                .Kd = 0,
-                .Improve = PID_Integral_Limit,
-                .IntegralLimit = 10000,
-                .MaxOut = 15000,
+                .IntegralLimit = 6000.0f,
+                .MaxOut = 15000.0f,
             },
         },
         .controller_setting_init_config = {
             .angle_feedback_source = MOTOR_FEED,
             .speed_feedback_source = MOTOR_FEED,
-
             .outer_loop_type = SPEED_LOOP,
-            .close_loop_type = SPEED_LOOP | CURRENT_LOOP,
+            .close_loop_type = SPEED_LOOP,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
         },
-        .motor_type = M3508};
-    friction_config.can_init_config.tx_id = 3,
+        .motor_type = M3508,
+    };
+
+    friction_config.can_init_config.tx_id = SHOOT_FRIC_L_CAN_ID;
+    friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     friction_l = DJIMotorInit(&friction_config);
 
-    friction_config.can_init_config.tx_id = 4; // 右摩擦轮,改txid和方向就行
+    friction_config.can_init_config.tx_id = SHOOT_FRIC_R_CAN_ID;
     friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
     friction_r = DJIMotorInit(&friction_config);
 
-    // 拨盘电机
+    /* 42mm 拨弹电机: CAN1 M3508 ID 7 */
     Motor_Init_Config_s loader_config = {
         .can_init_config = {
             .can_handle = &hcan1,
-            .tx_id = 7,
+            .tx_id = SHOOT_LOADER_CAN_ID,
         },
         .controller_param_init_config = {
             .angle_PID = {
-                // 如果启用位置环来控制发弹,需要较大的I值保证输出力矩的线性度否则出现接近拨出的力矩大幅下降
-                .Kp = 0, // 10
-                .Ki = 0,
-                .Kd = 0,
-                .MaxOut = 200,
+                .Kp = 10.0f,
+                .Ki = 0.0f,
+                .Kd = 0.0f,
+                .Improve = PID_Integral_Limit,
+                .IntegralLimit = 200.0f,
+                .MaxOut = 3600.0f,
             },
             .speed_PID = {
-                .Kp = 0, // 10
-                .Ki = 0, // 1
-                .Kd = 0,
+                .Kp = 6.0f,
+                .Ki = 0.5f,
+                .Kd = 0.0f,
                 .Improve = PID_Integral_Limit,
-                .IntegralLimit = 5000,
-                .MaxOut = 5000,
-            },
-            .current_PID = {
-                .Kp = 0, // 0.7
-                .Ki = 0, // 0.1
-                .Kd = 0,
-                .Improve = PID_Integral_Limit,
-                .IntegralLimit = 5000,
-                .MaxOut = 5000,
+                .IntegralLimit = 4000.0f,
+                .MaxOut = 10000.0f,
             },
         },
         .controller_setting_init_config = {
-            .angle_feedback_source = MOTOR_FEED, .speed_feedback_source = MOTOR_FEED,
-            .outer_loop_type = SPEED_LOOP, // 初始化成SPEED_LOOP,让拨盘停在原地,防止拨盘上电时乱转
-            .close_loop_type = CURRENT_LOOP | SPEED_LOOP,
-            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL, // 注意方向设置为拨盘的拨出的击发方向
+            .angle_feedback_source = MOTOR_FEED,
+            .speed_feedback_source = MOTOR_FEED,
+            .outer_loop_type = SPEED_LOOP,
+            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
+            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
         },
-        .motor_type = M2006 // 英雄使用m3508
+        .motor_type = M3508,
     };
     loader = DJIMotorInit(&loader_config);
+
+    shoot_motors[0] = friction_l;
+    shoot_motors[1] = friction_r;
+    shoot_motors[2] = loader;
+
+    StopShootMotors();
+    SetShootExpectedOnline(0);
 
     shoot_pub = PubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
     shoot_sub = SubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
 }
 
-/* 机器人发射机构控制核心任务 */
-void ShootTask()
+void ShootTask(void)
 {
-    // 从cmd获取控制数据
     SubGetMessage(shoot_sub, &shoot_cmd_recv);
 
-    // 对shoot mode等于SHOOT_STOP的情况特殊处理,直接停止所有电机(紧急停止)
+    if (shoot_cmd_recv.reset_session)
+    {
+        for (uint8_t i = 0; i < 3; ++i)
+            DJIMotorResetSession(shoot_motors[i]);
+        last_load_mode = LOAD_STOP;
+    }
+
+    uint8_t online_mask = 0;
+    uint8_t absent_cnt = 0;
+    for (uint8_t i = 0; i < 3; ++i)
+    {
+        if (DJIMotorIsOnline(shoot_motors[i], MOTOR_ONLINE_MAX_AGE_MS, MOTOR_ONLINE_MIN_FRAMES))
+            online_mask |= (uint8_t)(1u << i);
+        if (DJIMotorIsAbsent(shoot_motors[i], MOTOR_ABSENT_CONFIRM_MS))
+            absent_cnt++;
+    }
+
+    shoot_feedback_data.online_mask = online_mask;
+    shoot_feedback_data.all_online = (online_mask == 0x07u) ? 1u : 0u;
+    shoot_feedback_data.all_absent = (absent_cnt == 3u) ? 1u : 0u;
+    shoot_feedback_data.shoot_ready = (shoot_cmd_recv.shoot_mode == SHOOT_ON && shoot_feedback_data.all_online) ? 1u : 0u;
+
     if (shoot_cmd_recv.shoot_mode == SHOOT_OFF)
     {
-        DJIMotorStop(friction_l);
-        DJIMotorStop(friction_r);
-        DJIMotorStop(loader);
+        SetShootExpectedOnline(0);
+        StopShootMotors();
+        last_load_mode = LOAD_STOP;
+        PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
+        return;
     }
-    else // 恢复运行
+
+    if (shoot_cmd_recv.shoot_mode == SHOOT_STANDBY || !shoot_feedback_data.all_online)
     {
-        DJIMotorEnable(friction_l);
-        DJIMotorEnable(friction_r);
-        DJIMotorEnable(loader);
+        /* F 支路上电先保持零输出, 等待三台 C620 各自连续新鲜反馈 */
+        SetShootExpectedOnline(1);
+        StopShootMotors();
+        last_load_mode = LOAD_STOP;
+        PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
+        return;
     }
 
-    // 如果上一次触发单发或3发指令的时间加上不应期仍然大于当前时间(尚未休眠完毕),直接返回即可
-    // 单发模式主要提供给能量机关激活使用(以及英雄的射击大部分处于单发)
-    // if (hibernate_time + dead_time > DWT_GetTimeline_ms())
-    //     return;
+    /* SHOOT_ON 且三台电机全部新鲜在线 */
+    SetShootExpectedOnline(1);
+    DJIMotorEnable(friction_l);
+    DJIMotorEnable(friction_r);
+    DJIMotorEnable(loader);
 
-    // 若不在休眠状态,根据robotCMD传来的控制模式进行拨盘电机参考值设定和模式切换
-    switch (shoot_cmd_recv.load_mode)
-    {
-    // 停止拨盘
-    case LOAD_STOP:
-        DJIMotorOuterLoop(loader, SPEED_LOOP); // 切换到速度环
-        DJIMotorSetRef(loader, 0);             // 同时设定参考值为0,这样停止的速度最快
-        break;
-    // 单发模式,根据鼠标按下的时间,触发一次之后需要进入不响应输入的状态(否则按下的时间内可能多次进入,导致多次发射)
-    case LOAD_1_BULLET:                                                                     // 激活能量机关/干扰对方用,英雄用.
-        DJIMotorOuterLoop(loader, ANGLE_LOOP);                                              // 切换到角度环
-        DJIMotorSetRef(loader, loader->measure.total_angle + ONE_BULLET_DELTA_ANGLE); // 控制量增加一发弹丸的角度
-        hibernate_time = DWT_GetTimeline_ms();                                              // 记录触发指令的时间
-        dead_time = 150;                                                                    // 完成1发弹丸发射的时间
-        break;
-    // 三连发,如果不需要后续可能删除
-    case LOAD_3_BULLET:
-        DJIMotorOuterLoop(loader, ANGLE_LOOP);                                                  // 切换到速度环
-        DJIMotorSetRef(loader, loader->measure.total_angle + 3 * ONE_BULLET_DELTA_ANGLE); // 增加3发
-        hibernate_time = DWT_GetTimeline_ms();                                                  // 记录触发指令的时间
-        dead_time = 300;                                                                        // 完成3发弹丸发射的时间
-        break;
-    // 连发模式,对速度闭环,射频后续修改为可变,目前固定为1Hz
-    case LOAD_BURSTFIRE:
-        DJIMotorOuterLoop(loader, SPEED_LOOP);
-        DJIMotorSetRef(loader, shoot_cmd_recv.shoot_rate * 360 * REDUCTION_RATIO_LOADER / 8);
-        // x颗/秒换算成速度: 已知一圈的载弹量,由此计算出1s需要转的角度,注意换算角速度(DJIMotor的速度单位是angle per second)
-        break;
-    // 拨盘反转,对速度闭环,后续增加卡弹检测(通过裁判系统剩余热量反馈和电机电流)
-    // 也有可能需要从switch-case中独立出来
-    case LOAD_REVERSE:
-        DJIMotorOuterLoop(loader, SPEED_LOOP);
-        // ...
-        break;
-    default:
-        while (1)
-            ; // 未知模式,停止运行,检查指针越界,内存溢出等问题
-    }
-
-    // 确定是否开启摩擦轮,后续可能修改为键鼠模式下始终开启摩擦轮(上场时建议一直开启)
     if (shoot_cmd_recv.friction_mode == FRICTION_ON)
     {
-        // 根据收到的弹速设置设定摩擦轮电机参考值,需实测后填入
-        switch (shoot_cmd_recv.bullet_speed)
+        DJIMotorSetRef(friction_l, SHOOT_FRIC_TARGET_APS);
+        DJIMotorSetRef(friction_r, SHOOT_FRIC_TARGET_APS);
+    }
+    else
+    {
+        DJIMotorSetRef(friction_l, 0.0f);
+        DJIMotorSetRef(friction_r, 0.0f);
+    }
+
+    /* 摩擦轮未开启时禁止拨弹, 防止卡弹 */
+    loader_mode_e eff_load_mode = (shoot_cmd_recv.friction_mode == FRICTION_ON ||
+                                   shoot_cmd_recv.load_mode == LOAD_REVERSE)
+                                      ? shoot_cmd_recv.load_mode
+                                      : LOAD_STOP;
+
+    float now_ms = DWT_GetTimeline_ms();
+    if (now_ms >= (hibernate_time_ms + dead_time_ms))
+    {
+        switch (eff_load_mode)
         {
-        case SMALL_AMU_15:
-            DJIMotorSetRef(friction_l, 0);
-            DJIMotorSetRef(friction_r, 0);
+        case LOAD_STOP:
+            DJIMotorOuterLoop(loader, SPEED_LOOP);
+            DJIMotorSetRef(loader, 0.0f);
             break;
-        case SMALL_AMU_18:
-            DJIMotorSetRef(friction_l, 0);
-            DJIMotorSetRef(friction_r, 0);
+
+        case LOAD_1_BULLET:
+            if (last_load_mode != LOAD_1_BULLET)
+            {
+                DJIMotorOuterLoop(loader, ANGLE_LOOP);
+                DJIMotorSetRef(loader, loader->measure.total_angle + ONE_BULLET_DELTA_ANGLE * REDUCTION_RATIO_LOADER);
+                hibernate_time_ms = now_ms;
+                dead_time_ms = 250.0f;
+            }
             break;
-        case SMALL_AMU_30:
-            DJIMotorSetRef(friction_l, 0);
-            DJIMotorSetRef(friction_r, 0);
+
+        case LOAD_BURSTFIRE:
+            DJIMotorOuterLoop(loader, SPEED_LOOP);
+            DJIMotorSetRef(loader, shoot_cmd_recv.shoot_rate * ONE_BULLET_DELTA_ANGLE * REDUCTION_RATIO_LOADER);
             break;
-        default: // 当前为了调试设定的默认值4000,因为还没有加入裁判系统无法读取弹速.
-            DJIMotorSetRef(friction_l, 30000);
-            DJIMotorSetRef(friction_r, 30000);
+
+        case LOAD_REVERSE:
+            DJIMotorOuterLoop(loader, SPEED_LOOP);
+            DJIMotorSetRef(loader, SHOOT_LOADER_REV_APS);
+            break;
+
+        default:
+            DJIMotorOuterLoop(loader, SPEED_LOOP);
+            DJIMotorSetRef(loader, 0.0f);
             break;
         }
     }
-    else // 关闭摩擦轮
-    {
-        DJIMotorSetRef(friction_l, 0);
-        DJIMotorSetRef(friction_r, 0);
-    }
 
-    // 开关弹舱盖
-    if (shoot_cmd_recv.lid_mode == LID_CLOSE)
-    {
-        //...
-    }
-    else if (shoot_cmd_recv.lid_mode == LID_OPEN)
-    {
-        //...
-    }
-
-    // 反馈数据,目前暂时没有要设定的反馈数据,后续可能增加应用离线监测以及卡弹反馈
+    last_load_mode = eff_load_mode;
     PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
 }

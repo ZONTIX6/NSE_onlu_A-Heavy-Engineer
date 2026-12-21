@@ -1,15 +1,11 @@
 /**
  * @file dji_motor.h
  * @author neozng
- * @brief DJI智能电机头文件
- * @version 0.2
- * @date 2022-11-01
+ * @brief DJI智能电机头文件 (适配 RMUL 2027 重装 CAN 分阶段调度与单发送者功率限制)
+ * @version 0.3
+ * @date 2026-12-21
  *
- * @todo  1. 给不同的电机设置不同的低通滤波器惯性系数而不是统一使用宏
-          2. 为M2006和M3508增加开环的零位校准函数,并在初始化时调用(根据用户配置决定是否调用)
-
  * @copyright Copyright (c) 2022 HNU YueLu EC all rights reserved
- *
  */
 
 #ifndef DJI_MOTOR_H
@@ -24,28 +20,37 @@
 #define DJI_MOTOR_CNT 12
 
 /* 滤波系数设置为1的时候即关闭滤波 */
-#define SPEED_SMOOTH_COEF 0.85f      // 最好大于0.85
-#define CURRENT_SMOOTH_COEF 0.9f     // 必须大于0.9
-#define ECD_ANGLE_COEF_DJI 0.043945f // (360/8192),将编码器值转化为角度制
+#define SPEED_SMOOTH_COEF 0.85f
+#define CURRENT_SMOOTH_COEF 0.9f
+#define ECD_ANGLE_COEF_DJI 0.0439453125f // (360.0f / 8192.0f)
 
-/* DJI电机CAN反馈信息*/
+/* DJI 6个发送分组索引 (2路CAN * 3帧ID), 严格一一对应 sender_assignment[] */
+typedef enum
+{
+    DJI_GROUP_CAN1_1FF = 0, // CAN1 0x1FF: 可拆云台 (3508 ID 5/6/7 + GM6020 ID 4)
+    DJI_GROUP_CAN1_200 = 1, // CAN1 0x200: 龙门架 (3508 ID 1/2/3/4)
+    DJI_GROUP_CAN1_2FF = 2, // CAN1 0x2FF: 未使用
+    DJI_GROUP_CAN2_1FF = 3, // CAN2 0x1FF: 未使用
+    DJI_GROUP_CAN2_200 = 4, // CAN2 0x200: 底盘四轮 (3508 ID 1/2/3/4)
+    DJI_GROUP_CAN2_2FF = 5, // CAN2 0x2FF: 未使用
+    DJI_GROUP_CNT = 6,
+} DJI_Sender_Group_e;
+
+/* DJI电机CAN反馈信息 */
 typedef struct
 {
     uint16_t last_ecd;        // 上一次读取的编码器值
-    uint16_t ecd;             // 0-8191,刻度总共有8192格
-    float angle_single_round; // 单圈角度
-    float speed_aps;          // 角速度,单位为:度/秒
+    uint16_t ecd;             // 0-8191
+    float angle_single_round; // 单圈角度 (deg)
+    float speed_aps;          // 角速度 (deg/s)
     int16_t real_current;     // 实际电流
-    uint8_t temperature;      // 温度 Celsius
+    uint8_t temperature;      // 温度 (Celsius)
 
-    float total_angle;   // 总角度,注意方向
-    int32_t total_round; // 总圈数,注意方向
+    float total_angle;        // 总角度 (deg)
+    int32_t total_round;      // 总圈数
+    uint8_t first_frame_flag; // 本次上电会话首帧标志
 } DJI_Motor_Measure_s;
 
-/**
- * @brief DJI intelligent motor typedef
- *
- */
 typedef struct
 {
     DJI_Motor_Measure_s measure;            // 电机测量值
@@ -53,78 +58,69 @@ typedef struct
     Motor_Controller_s motor_controller;    // 电机控制器
 
     CANInstance *motor_can_instance; // 电机CAN实例
-    // 分组发送设置
-    uint8_t sender_group;
-    uint8_t message_num;
+    uint8_t sender_group;            // 发送分组索引 (DJI_Sender_Group_e)
+    uint8_t message_num;             // 组内槽位 (0~3)
 
     Motor_Type_e motor_type;        // 电机类型
     Motor_Working_Type_e stop_flag; // 启停标志
+    uint8_t expected_online;        // 当前阶段是否预期在线(未上电支路置0以屏蔽误报)
 
-    DaemonInstance* daemon;
+    DaemonInstance *daemon;
     uint32_t feed_cnt;
+    uint32_t session_rx_cnt; // 当前会话收到的有效帧数
+    uint32_t last_rx_ms;     // 当前会话最近有效帧时间戳(ms)
     float dt;
 } DJIMotorInstance;
 
-/**
- * @brief 调用此函数注册一个DJI智能电机,需要传递较多的初始化参数,请在application初始化的时候调用此函数
- *        推荐传参时像标准库一样构造initStructure然后传入此函数.
- *        recommend: type xxxinitStructure = {.member1=xx,
- *                                            .member2=xx,
- *                                             ....};
- *        请注意不要在一条总线上挂载过多的电机(超过6个),若一定要这么做,请降低每个电机的反馈频率(设为500Hz),
- *        并减小DJIMotorControl()任务的运行频率.
- *
- * @attention M3508和M2006的反馈报文都是0x200+id,而GM6020的反馈是0x204+id,请注意前两者和后者的id不要冲突.
- *            如果产生冲突,在初始化电机的时候会进入IDcrash_Handler(),可以通过debug来判断是否出现冲突.
- *
- * @param config 电机初始化结构体,包含了电机控制设置,电机PID参数设置,电机类型以及电机挂载的CAN设置
- *
- * @return DJIMotorInstance*
- */
 DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config);
 
-/**
- * @brief 被application层的应用调用,给电机设定参考值.
- *        对于应用,可以将电机视为传递函数为1的设备,不需要关心底层的闭环
- *
- * @param motor 要设置的电机
- * @param ref 设定参考值
- */
 void DJIMotorSetRef(DJIMotorInstance *motor, float ref);
-
-/**
- * @brief 切换反馈的目标来源,如将角速度和角度的来源换为IMU(小陀螺模式常用)
- *
- * @param motor 要切换反馈数据来源的电机
- * @param loop  要切换反馈数据来源的控制闭环
- * @param type  目标反馈模式
- */
 void DJIMotorChangeFeed(DJIMotorInstance *motor, Closeloop_Type_e loop, Feedback_Source_e type);
-
-/**
- * @brief 该函数被motor_task调用运行在rtos上,motor_stask内通过osDelay()确定控制频率
- */
-void DJIMotorControl();
-
-/**
- * @brief 停止电机,注意不是将设定值设为零,而是直接给电机发送的电流值置零
- *
- */
 void DJIMotorStop(DJIMotorInstance *motor);
-
-/**
- * @brief 启动电机,此时电机会响应设定值
- *        初始化时不需要此函数,因为stop_flag的默认值为0
- *
- */
 void DJIMotorEnable(DJIMotorInstance *motor);
+void DJIMotorOuterLoop(DJIMotorInstance *motor, Closeloop_Type_e outer_loop);
+
+/* ---- 分阶段调度、会话管理与统一功率控制接口 ---- */
 
 /**
- * @brief 修改电机闭环目标(外层闭环)
- *
- * @param motor  要修改的电机实例指针
- * @param outer_loop 外层闭环类型
+ * @brief 设置指定发送组的分阶段发送许可(未许可时停发该帧并清零缓存)
  */
-void DJIMotorOuterLoop(DJIMotorInstance *motor, Closeloop_Type_e outer_loop);
+void DJIMotorSetGroupTxPermit(DJI_Sender_Group_e group, uint8_t permit);
+
+/**
+ * @brief 查询指定发送组当前是否允许发送
+ */
+uint8_t DJIMotorGetGroupTxPermit(DJI_Sender_Group_e group);
+
+/**
+ * @brief 设置单个电机当前阶段是否预期在线(用于抑制未上电支路的掉线刷屏)
+ */
+void DJIMotorSetExpectedOnline(DJIMotorInstance *motor, uint8_t expected);
+
+/**
+ * @brief 清除电机旧会话状态(首帧标志、帧计数、时间戳、PID历史与目标值)
+ */
+void DJIMotorResetSession(DJIMotorInstance *motor);
+
+/**
+ * @brief 判断电机反馈是否新鲜且达到最少连续有效帧数
+ */
+uint8_t DJIMotorIsOnline(DJIMotorInstance *motor, uint32_t max_age_ms, uint32_t min_valid_cnt);
+
+/**
+ * @brief 判断电机反馈是否已持续消失(用于交接确认验证下电退出)
+ */
+uint8_t DJIMotorIsAbsent(DJIMotorInstance *motor, uint32_t absent_ms);
+
+/**
+ * @brief 为指定发送组设置统一功率上限(W); 设为 <= 0 则关闭功率限制
+ *        用于 CAN2 底盘四轮在唯一发送者内完成统一限功率, 禁止再独立发包
+ */
+void DJIMotorSetGroupPowerLimit(DJI_Sender_Group_e group, float max_power_w);
+
+/**
+ * @brief 电机控制核心任务(由 MotorControlTask 以 500 Hz 调用)
+ */
+void DJIMotorControl(void);
 
 #endif // !DJI_MOTOR_H

@@ -86,20 +86,20 @@ void MyUIInit()
     UICharRefresh(&referee_recv_info->referee_id, UI_State_sta[2]);
     UICharDraw(&UI_State_sta[3], "ss3", UI_Graph_ADD, 8, UI_Color_Pink, 15, 2, 150, 600, "frict:");
     UICharRefresh(&referee_recv_info->referee_id, UI_State_sta[3]);
-    UICharDraw(&UI_State_sta[4], "ss4", UI_Graph_ADD, 8, UI_Color_Pink, 15, 2, 150, 550, "lid:");
+    UICharDraw(&UI_State_sta[4], "ss4", UI_Graph_ADD, 8, UI_Color_Pink, 15, 2, 150, 550, "stage:");
     UICharRefresh(&referee_recv_info->referee_id, UI_State_sta[4]);
 
     // 绘制车辆状态标志，动态
     // 由于初始化时xxx_last_mode默认为0，所以此处对应UI也应该设为0时对应的UI，防止模式不变的情况下无法置位flag，导致UI无法刷新
     UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_ADD, 8, UI_Color_Main, 15, 2, 270, 750, "zeroforce");
     UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[0]);
-    UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_ADD, 8, UI_Color_Yellow, 15, 2, 270, 700, "zeroforce");
+    UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_ADD, 8, UI_Color_Yellow, 15, 2, 270, 700, "offline  ");
     UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[1]);
     UICharDraw(&UI_State_dyn[2], "sd2", UI_Graph_ADD, 8, UI_Color_Orange, 15, 2, 270, 650, "off");
     UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[2]);
     UICharDraw(&UI_State_dyn[3], "sd3", UI_Graph_ADD, 8, UI_Color_Pink, 15, 2, 270, 600, "off");
     UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[3]);
-    UICharDraw(&UI_State_dyn[4], "sd4", UI_Graph_ADD, 8, UI_Color_Pink, 15, 2, 270, 550, "open ");
+    UICharDraw(&UI_State_dyn[4], "sd4", UI_Graph_ADD, 8, UI_Color_Pink, 15, 2, 270, 550, "grab   ");
     UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[4]);
 
     // 底盘功率显示，静态
@@ -130,44 +130,36 @@ static void RobotModeTest(Referee_Interactive_info_t *_Interactive_data) // 测�
     switch (count1 % 4)
     {
     case 0:
-    {
         _Interactive_data->chassis_mode = CHASSIS_ZERO_FORCE;
-        _Interactive_data->gimbal_mode = GIMBAL_ZERO_FORCE;
-        _Interactive_data->shoot_mode = SHOOT_ON;
-        _Interactive_data->friction_mode = FRICTION_ON;
-        _Interactive_data->lid_mode = LID_OPEN;
-        _Interactive_data->Chassis_Power_Data.chassis_power_mx += 3.5;
-        if (_Interactive_data->Chassis_Power_Data.chassis_power_mx >= 18)
-            _Interactive_data->Chassis_Power_Data.chassis_power_mx = 0;
+        _Interactive_data->gimbal_mode = GIMBAL_OFFLINE;
+        _Interactive_data->shoot_mode = SHOOT_OFF;
+        _Interactive_data->friction_mode = FRICTION_OFF;
+        _Interactive_data->heavy_stage = STAGE_GRAB_CARRY;
+        _Interactive_data->Chassis_Power_Data.chassis_power_mx += 3.5f;
+        if (_Interactive_data->Chassis_Power_Data.chassis_power_mx >= 18.0f)
+            _Interactive_data->Chassis_Power_Data.chassis_power_mx = 0.0f;
         break;
-    }
     case 1:
-    {
-        _Interactive_data->chassis_mode = CHASSIS_ROTATE;
-        _Interactive_data->gimbal_mode = GIMBAL_FREE_MODE;
-        _Interactive_data->shoot_mode = SHOOT_OFF;
-        _Interactive_data->friction_mode = FRICTION_OFF;
-        _Interactive_data->lid_mode = LID_CLOSE;
-        break;
-    }
-    case 2:
-    {
-        _Interactive_data->chassis_mode = CHASSIS_NO_FOLLOW;
-        _Interactive_data->gimbal_mode = GIMBAL_GYRO_MODE;
-        _Interactive_data->shoot_mode = SHOOT_ON;
-        _Interactive_data->friction_mode = FRICTION_ON;
-        _Interactive_data->lid_mode = LID_OPEN;
-        break;
-    }
-    case 3:
-    {
-        _Interactive_data->chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
+        _Interactive_data->chassis_mode = CHASSIS_STOP_HOLD;
         _Interactive_data->gimbal_mode = GIMBAL_ZERO_FORCE;
         _Interactive_data->shoot_mode = SHOOT_OFF;
         _Interactive_data->friction_mode = FRICTION_OFF;
-        _Interactive_data->lid_mode = LID_CLOSE;
+        _Interactive_data->heavy_stage = STAGE_CHECK_RELEASE;
         break;
-    }
+    case 2:
+        _Interactive_data->chassis_mode = CHASSIS_DRIVE;
+        _Interactive_data->gimbal_mode = GIMBAL_ZERO_FORCE;
+        _Interactive_data->shoot_mode = SHOOT_STANDBY;
+        _Interactive_data->friction_mode = FRICTION_OFF;
+        _Interactive_data->heavy_stage = STAGE_HANDOVER_CONFIRM;
+        break;
+    case 3:
+        _Interactive_data->chassis_mode = CHASSIS_DRIVE;
+        _Interactive_data->gimbal_mode = GIMBAL_ACTIVE;
+        _Interactive_data->shoot_mode = SHOOT_ON;
+        _Interactive_data->friction_mode = FRICTION_ON;
+        _Interactive_data->heavy_stage = STAGE_MOUNTED_RUN;
+        break;
     default:
         break;
     }
@@ -184,15 +176,14 @@ static void MyUIRefresh(referee_info_t *referee_recv_info, Referee_Interactive_i
         case CHASSIS_ZERO_FORCE:
             UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "zeroforce");
             break;
-        case CHASSIS_ROTATE:
-            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "rotate   ");
-            // 此处注意字数对齐问题，字数相同才能覆盖掉
+        case CHASSIS_STOP_HOLD:
+            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "stop_hold");
             break;
-        case CHASSIS_NO_FOLLOW:
-            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "nofollow ");
+        case CHASSIS_DRIVE:
+            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "drive    ");
             break;
-        case CHASSIS_FOLLOW_GIMBAL_YAW:
-            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "follow   ");
+        case CHASSIS_FINE_ALIGN:
+            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "align    ");
             break;
         }
         UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[0]);
@@ -203,21 +194,15 @@ static void MyUIRefresh(referee_info_t *referee_recv_info, Referee_Interactive_i
     {
         switch (_Interactive_data->gimbal_mode)
         {
+        case GIMBAL_OFFLINE:
+            UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_Change, 8, UI_Color_Yellow, 15, 2, 270, 700, "offline  ");
+            break;
         case GIMBAL_ZERO_FORCE:
-        {
             UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_Change, 8, UI_Color_Yellow, 15, 2, 270, 700, "zeroforce");
             break;
-        }
-        case GIMBAL_FREE_MODE:
-        {
-            UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_Change, 8, UI_Color_Yellow, 15, 2, 270, 700, "free     ");
+        case GIMBAL_ACTIVE:
+            UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_Change, 8, UI_Color_Yellow, 15, 2, 270, 700, "active   ");
             break;
-        }
-        case GIMBAL_GYRO_MODE:
-        {
-            UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_Change, 8, UI_Color_Yellow, 15, 2, 270, 700, "gyro     ");
-            break;
-        }
         }
         UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[1]);
         _Interactive_data->Referee_Interactive_Flag.gimbal_flag = 0;
@@ -225,7 +210,10 @@ static void MyUIRefresh(referee_info_t *referee_recv_info, Referee_Interactive_i
     // shoot
     if (_Interactive_data->Referee_Interactive_Flag.shoot_flag == 1)
     {
-        UICharDraw(&UI_State_dyn[2], "sd2", UI_Graph_Change, 8, UI_Color_Pink, 15, 2, 270, 650, _Interactive_data->shoot_mode == SHOOT_ON ? "on " : "off");
+        const char *shoot_str = (_Interactive_data->shoot_mode == SHOOT_ON)
+                                    ? "on "
+                                    : ((_Interactive_data->shoot_mode == SHOOT_STANDBY) ? "stb" : "off");
+        UICharDraw(&UI_State_dyn[2], "sd2", UI_Graph_Change, 8, UI_Color_Pink, 15, 2, 270, 650, (char *)shoot_str);
         UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[2]);
         _Interactive_data->Referee_Interactive_Flag.shoot_flag = 0;
     }
@@ -236,12 +224,31 @@ static void MyUIRefresh(referee_info_t *referee_recv_info, Referee_Interactive_i
         UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[3]);
         _Interactive_data->Referee_Interactive_Flag.friction_flag = 0;
     }
-    // lid
-    if (_Interactive_data->Referee_Interactive_Flag.lid_flag == 1)
+    // stage
+    if (_Interactive_data->Referee_Interactive_Flag.stage_flag == 1)
     {
-        UICharDraw(&UI_State_dyn[4], "sd4", UI_Graph_Change, 8, UI_Color_Pink, 15, 2, 270, 550, _Interactive_data->lid_mode == LID_OPEN ? "open " : "close");
+        const char *stage_str = "grab   ";
+        switch (_Interactive_data->heavy_stage)
+        {
+        case STAGE_GRAB_CARRY:
+            stage_str = "grab   ";
+            break;
+        case STAGE_CHECK_RELEASE:
+            stage_str = "check  ";
+            break;
+        case STAGE_HANDOVER_CONFIRM:
+            stage_str = "handovr";
+            break;
+        case STAGE_MOUNTED_RUN:
+            stage_str = "mounted";
+            break;
+        case STAGE_UNMOUNT_PREP:
+            stage_str = "unmount";
+            break;
+        }
+        UICharDraw(&UI_State_dyn[4], "sd4", UI_Graph_Change, 8, UI_Color_Pink, 15, 2, 270, 550, (char *)stage_str);
         UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[4]);
-        _Interactive_data->Referee_Interactive_Flag.lid_flag = 0;
+        _Interactive_data->Referee_Interactive_Flag.stage_flag = 0;
     }
     // power
     if (_Interactive_data->Referee_Interactive_Flag.Power_flag == 1)
@@ -285,10 +292,10 @@ static void UIChangeCheck(Referee_Interactive_info_t *_Interactive_data)
         _Interactive_data->friction_last_mode = _Interactive_data->friction_mode;
     }
 
-    if (_Interactive_data->lid_mode != _Interactive_data->lid_last_mode)
+    if (_Interactive_data->heavy_stage != _Interactive_data->heavy_last_stage)
     {
-        _Interactive_data->Referee_Interactive_Flag.lid_flag = 1;
-        _Interactive_data->lid_last_mode = _Interactive_data->lid_mode;
+        _Interactive_data->Referee_Interactive_Flag.stage_flag = 1;
+        _Interactive_data->heavy_last_stage = _Interactive_data->heavy_stage;
     }
 
     if (_Interactive_data->Chassis_Power_Data.chassis_power_mx != _Interactive_data->Chassis_last_Power_Data.chassis_power_mx)

@@ -91,12 +91,8 @@ modules/master_machine/master_process.c \
 modules/master_machine/seasky_protocol.c \
 modules/motor/DJImotor/dji_motor.c \
 modules/motor/DMmotor/dmmotor.c \
-modules/motor/HTmotor/HT04.c \
-modules/motor/LKmotor/LK9025.c \
-modules/motor/step_motor/step_motor.c \
 modules/motor/servo_motor/servo_motor.c \
 modules/motor/motor_task.c \
-modules/motor/power_control.c \
 modules/oled/oled.c \
 modules/remote/remote_control.c \
 modules/can_comm/can_comm.c \
@@ -113,13 +109,14 @@ modules/referee/rm_referee.c \
 modules/referee/referee_UI.c \
 modules/referee/referee_task.c \
 modules/standard_cmd/std_cmd.c \
-modules/super_cap/super_cap.c \
 modules/unicomm/unicomm.c \
 modules/key/key.c \
 application/gimbal/gimbal.c \
 application/chassis/chassis.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
+application/gantry/gantry.c \
+application/gripper/gripper.c \
 application/robot.c \
 Core/Src/main.c \
 Core/Src/gpio.c \
@@ -216,6 +213,8 @@ C_INCLUDES =  \
 -Iapplication/shoot \
 -Iapplication/gimbal \
 -Iapplication/cmd \
+-Iapplication/gantry \
+-Iapplication/gripper \
 -Iapplication \
 -Ibsp/dwt \
 -Ibsp/adc \
@@ -231,9 +230,6 @@ C_INCLUDES =  \
 -Imodules/master_machine \
 -Imodules/motor/DJImotor \
 -Imodules/motor/DMmotor \
--Imodules/motor/LKmotor \
--Imodules/motor/HTmotor \
--Imodules/motor/step_motor \
 -Imodules/motor/servo_motor \
 -Imodules/motor \
 -Imodules/oled \
@@ -247,7 +243,6 @@ C_INCLUDES =  \
 -Imodules/TFminiPlus \
 -Imodules/referee \
 -Imodules/standard_cmd \
--Imodules/super_cap \
 -Imodules/unicomm \
 -Imodules/key \
 -Imodules \
@@ -257,7 +252,7 @@ C_INCLUDES =  \
 # compile gcc flags
 ASFLAGS = $(MCU) $(AS_DEFS) $(AS_INCLUDES) $(OPT) -Wall -fdata-sections -ffunction-sections
 
-CFLAGS += $(MCU) $(C_DEFS) $(C_INCLUDES) $(OPT) -Wall -fdata-sections -ffunction-sections
+CFLAGS += -std=gnu17 $(MCU) $(C_DEFS) $(C_INCLUDES) $(OPT) -Wall -fdata-sections -ffunction-sections
 
 ifeq ($(DEBUG), 1)
 CFLAGS += -g -gdwarf-2

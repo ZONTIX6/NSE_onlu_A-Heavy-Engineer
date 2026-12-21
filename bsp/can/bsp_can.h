@@ -4,11 +4,25 @@
 #include <stdint.h>
 #include "can.h"
 
-// 最多能够支持的CAN设备数
-#define CAN_MX_REGISTER_CNT 16     // 这个数量取决于CAN总线的负载
-#define MX_CAN_FILTER_CNT (2 * 14) // 最多可以使用的CAN过滤器数量,目前远不会用到这么多
-#define DEVICE_CAN_CNT 2           // 根据板子设定,F407IG有CAN1,CAN2,因此为2;F334只有一个,则设为1
-// 如果只有1个CAN,还需要把bsp_can.c中所有的hcan2变量改为hcan1(别担心,主要是总线和FIFO的负载均衡,不影响功能)
+// 最多能够支持的CAN设备数 (重装共12台DJI + 1台DM4310 = 13台)
+#define CAN_MX_REGISTER_CNT 16
+#define MX_CAN_FILTER_CNT (2 * 14)
+#define DEVICE_CAN_CNT 2
+
+/* 单路CAN总线运行状态诊断 */
+typedef struct
+{
+    uint32_t rx_cnt;
+    uint32_t tx_ok_cnt;
+    uint32_t tx_fail_cnt;
+    uint32_t tx_timeout_cnt;
+    uint32_t fifo_ovf_cnt;
+    uint32_t esr;
+    uint8_t tec;
+    uint8_t rec;
+    uint8_t bus_off;
+    uint8_t error_passive;
+} CAN_Bus_Status_s;
 
 /* can instance typedef, every module registered to CAN should have this variable */
 #pragma pack(1)
@@ -18,13 +32,15 @@ typedef struct _
     CAN_TxHeaderTypeDef txconf;    // CAN报文发送配置
     uint32_t tx_id;                // 发送id
     uint32_t tx_mailbox;           // CAN消息填入的邮箱号
-    uint8_t tx_buff[8];            // 发送缓存,发送消息长度可以通过CANSetDLC()设定,最大为8
-    uint8_t rx_buff[8];            // 接收缓存,最大消息长度为8
+    uint8_t tx_buff[8];            // 发送缓存,最大为8
+    uint8_t rx_buff[8];            // 接收缓存,最大为8
     uint32_t rx_id;                // 接收id
     uint8_t rx_len;                // 接收长度,可能为0-8
+    uint32_t last_rx_ms;           // 最近一次收到有效帧的系统时间(ms)
+    uint32_t rx_cnt;               // 累计收到有效帧计数
     // 接收的回调函数,用于解析接收到的数据
-    void (*can_module_callback)(struct _ *); // callback needs an instance to tell among registered ones
-    void *id;                                // 使用can外设的模块指针(即id指向的模块拥有此can实例,是父子关系)
+    void (*can_module_callback)(struct _ *);
+    void *id; // 使用can外设的模块指针(父子关系)
 } CANInstance;
 #pragma pack()
 
@@ -35,34 +51,48 @@ typedef struct
     uint32_t tx_id;                             // 发送id
     uint32_t rx_id;                             // 接收id
     void (*can_module_callback)(CANInstance *); // 处理接收数据的回调函数
-    void *id;                                   // 拥有can实例的模块地址,用于区分不同的模块(如果有需要的话),如果不需要可以不传入
+    void *id;                                   // 拥有can实例的模块地址
 } CAN_Init_Config_s;
 
 /**
- * @brief Register a module to CAN service,remember to call this before using a CAN device
- *        注册(初始化)一个can实例,需要传入初始化配置的指针.
- * @param config init config
- * @return CANInstance* can instance owned by module
+ * @brief 注册(初始化)一个CAN实例
+ * @param config 初始化配置
+ * @return CANInstance* CAN实例指针
  */
 CANInstance *CANRegister(CAN_Init_Config_s *config);
 
 /**
- * @brief 修改CAN发送报文的数据帧长度;注意最大长度为8,在没有进行修改的时候,默认长度为8
- *
- * @param _instance 要修改长度的can实例
- * @param length    设定长度
+ * @brief 修改CAN发送报文的数据帧长度(1~8)
  */
 void CANSetDLC(CANInstance *_instance, uint8_t length);
 
 /**
- * @brief transmit mesg through CAN device,通过can实例发送消息
- *        发送前需要向CAN实例的tx_buff写入发送数据
- * 
- * @attention 超时时间不应该超过调用此函数的任务的周期,否则会导致任务阻塞
- * 
- * @param timeout 超时时间,单位为ms;后续改为us,获得更精确的控制
- * @param _instance* can instance owned by module
+ * @brief 通过CAN实例发送消息(毫秒超时,兼容旧接口)
  */
-uint8_t CANTransmit(CANInstance *_instance,uint8_t timeout);
+uint8_t CANTransmit(CANInstance *_instance, uint8_t timeout);
+
+/**
+ * @brief 通过CAN实例发送消息(微秒超时,防止一路总线阻塞另一路)
+ * @param _instance CAN实例指针
+ * @param timeout_us 等待空闲邮箱的最大微秒数
+ * @return uint8_t 1:成功入队, 0:超时/Bus-Off/发送失败
+ */
+uint8_t CANTransmitUs(CANInstance *_instance, uint32_t timeout_us);
+
+/**
+ * @brief 取消指定CAN外设所有待发送邮箱,用于分阶段切换前清理过期报文
+ */
+void CANAbortTxMailboxes(CAN_HandleTypeDef *hcan);
+
+/**
+ * @brief 获取指定CAN总线实时健康状态(TEC/REC/Bus-Off/发送失败计数)
+ */
+const CAN_Bus_Status_s *CANGetBusStatus(CAN_HandleTypeDef *hcan);
+
+/**
+ * @brief 尝试从Bus-Off状态恢复指定CAN总线
+ * @return uint8_t 1:已恢复或无需恢复, 0:恢复失败
+ */
+uint8_t CANBusRecover(CAN_HandleTypeDef *hcan);
 
 #endif

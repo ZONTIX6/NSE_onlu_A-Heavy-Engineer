@@ -124,6 +124,13 @@ typedef struct // config parameter
 void PIDInit(PIDInstance *pid, PID_Init_Config_s *config);
 
 /**
+ * @brief 重置PID运行历史(积分、误差、输出与时间基准),保留配置参数
+ *
+ * @param pid PID实例指针
+ */
+void PIDReset(PIDInstance *pid);
+
+/**
  * @brief 计算PID输出
  *
  * @param pid     PID实例指针
