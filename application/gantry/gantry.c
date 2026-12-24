@@ -23,6 +23,8 @@ static Gantry_Ctrl_Cmd_s gantry_cmd_recv;
 static Gantry_Upload_Data_s gantry_feedback_data;
 
 static uint8_t sync_fault_latched = 0;
+static uint8_t reference_armed;
+static float x_origin, z_origin;
 
 static void StopAllGantry(void)
 {
@@ -129,12 +131,18 @@ void GantryTask(void)
         for (uint8_t i = 0; i < 4; ++i)
             DJIMotorResetSession(gantry_motors[i]);
         sync_fault_latched = 0;
+        reference_armed = gantry_feedback_data.referenced = 0;
     }
 
     uint8_t online_mask = 0;
+    uint8_t lost = 0;
+    uint8_t stationary = 1;
     uint8_t absent_cnt = 0;
     for (uint8_t i = 0; i < 4; ++i)
     {
+        lost |= gantry_motors[i]->position_lost;
+        if (fabsf(gantry_motors[i]->measure.speed_aps) > GANTRY_REFERENCE_MAX_APS)
+            stationary = 0;
         if (DJIMotorIsOnline(gantry_motors[i], MOTOR_ONLINE_MAX_AGE_MS, MOTOR_ONLINE_MIN_FRAMES))
             online_mask |= (uint8_t)(1u << i);
         if (DJIMotorIsAbsent(gantry_motors[i], MOTOR_ABSENT_CONFIRM_MS))
@@ -148,11 +156,35 @@ void GantryTask(void)
     gantry_feedback_data.online_mask = online_mask;
     gantry_feedback_data.all_online = (online_mask == 0x0Fu) ? 1u : 0u;
     gantry_feedback_data.all_absent = (absent_cnt == 4u) ? 1u : 0u;
+    // 不从断流前角度推断位置。回零信号需在新会话中先低后高，静止时成对取基准。
+    if (!gantry_cmd_recv.reference_valid || lost || online_mask != 0x0fu ||
+        gantry_cmd_recv.gantry_mode == GANTRY_POWER_OFF)
+    {
+        gantry_feedback_data.referenced = 0;
+        reference_armed = !gantry_cmd_recv.reference_valid && online_mask == 0x0fu &&
+                          gantry_cmd_recv.gantry_mode != GANTRY_POWER_OFF;
+        if (lost && reference_armed)
+        {
+            for (uint8_t i = 0; i < 4; ++i)
+                gantry_motors[i]->position_lost = 0;
+        }
+    }
+    else if (reference_armed && stationary && gantry_cmd_recv.gantry_mode != GANTRY_MANUAL)
+    {
+        x_origin = x_skew;
+        z_origin = z_skew;
+        reference_armed = 0;
+        gantry_feedback_data.referenced = 1;
+        sync_fault_latched = 0;
+    }
+    x_skew -= x_origin;
+    z_skew -= z_origin;
     gantry_feedback_data.x_skew_deg = x_skew;
     gantry_feedback_data.z_skew_deg = z_skew;
 
 #if HEAVY_ENABLE_GANTRY_SYNC
-    if (gantry_cmd_recv.gantry_mode == GANTRY_HOLD || gantry_cmd_recv.gantry_mode == GANTRY_MANUAL)
+    if (gantry_feedback_data.referenced &&
+        (gantry_cmd_recv.gantry_mode == GANTRY_HOLD || gantry_cmd_recv.gantry_mode == GANTRY_MANUAL))
     {
         if (fabsf(x_skew) > GANTRY_X_MAX_SKEW_DEG || fabsf(z_skew) > GANTRY_Z_MAX_SKEW_DEG)
             sync_fault_latched = 1;
@@ -171,7 +203,8 @@ void GantryTask(void)
 
     SetGantryExpectedOnline(1);
 
-    if (gantry_cmd_recv.gantry_mode == GANTRY_ZERO_FORCE || sync_fault_latched)
+    if (gantry_cmd_recv.gantry_mode == GANTRY_ZERO_FORCE || sync_fault_latched ||
+        (HEAVY_ENABLE_GANTRY_SYNC && !gantry_feedback_data.referenced))
     {
         StopAllGantry();
         PubPushMessage(gantry_pub, (void *)&gantry_feedback_data);

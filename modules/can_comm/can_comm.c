@@ -28,6 +28,16 @@ static void CANCommRxCallback(CANInstance *_instance)
     CANCommInstance *comm = (CANCommInstance *)_instance->id; // 注意写法,将can instance的id强制转换为CANCommInstance*类型
 
     /* 当前接收状态判断 */
+    if (comm->recv_state && _instance->last_rx_ms - comm->last_frame_ms > 4u)
+        CANCommResetRx(comm);
+    comm->last_frame_ms = _instance->last_rx_ms;
+    uint8_t remaining = comm->recv_buf_len - comm->cur_recv_len;
+    if (_instance->rx_len != (remaining > 8u ? 8u : remaining) ||
+        (!comm->recv_state && _instance->rx_len < 2u))
+    {
+        CANCommResetRx(comm);
+        return;
+    }
     if (_instance->rx_buff[0] == CAN_COMM_HEADER && comm->recv_state == 0) // 之前尚未开始接收且此次包里第一个位置是帧头
     {
         if (_instance->rx_buff[1] == comm->recv_data_len) // 如果这一包里的datalen也等于我们设定接收长度(这是因为暂时不支持动态包长)
@@ -60,6 +70,8 @@ static void CANCommRxCallback(CANInstance *_instance)
                 if (comm->raw_recvbuf[comm->recv_buf_len - 2] == crc_8(comm->raw_recvbuf + 2, comm->recv_data_len))
                 { // 数据量大的话考虑使用DMA
                     memcpy(comm->unpacked_recv_data, comm->raw_recvbuf + 2, comm->recv_data_len);
+                    comm->received = 1;
+                    comm->last_valid_ms = _instance->last_rx_ms;
                     comm->update_flag = 1;           // 数据更新flag置为1
                     DaemonReload(comm->comm_daemon); // 重载daemon,避免数据更新后一直不被读取而导致数据更新不及时
                 }
@@ -73,7 +85,14 @@ static void CANCommRxCallback(CANInstance *_instance)
 static void CANCommLostCallback(void *cancomm)
 {
     CANCommInstance *comm = (CANCommInstance *)cancomm;
-    CANCommResetRx(comm);
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    if (!DaemonIsOnline(comm->comm_daemon))
+    {
+        comm->received = 0;
+        CANCommResetRx(comm);
+    }
+    __set_PRIMASK(mask);
     LOGWARNING("[can_comm] can comm rx[0x%lx] lost, reset rx state.", comm->can_ins->rx_id);
 }
 
@@ -130,5 +149,18 @@ void *CANCommGet(CANCommInstance *instance)
 
 uint8_t CANCommIsOnline(CANCommInstance *instance)
 {
-    return DaemonIsOnline(instance->comm_daemon);
+    return instance->received && DaemonIsOnline(instance->comm_daemon);
+}
+
+uint8_t CANCommRead(CANCommInstance *instance, void *out, uint32_t max_age_ms)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    uint8_t valid = CANCommIsOnline(instance) && HAL_GetTick() - instance->last_valid_ms <= max_age_ms;
+    if (valid)
+        memcpy(out, CANCommGet(instance), instance->recv_data_len);
+    else
+        memset(out, 0, instance->recv_data_len);
+    __set_PRIMASK(mask);
+    return valid;
 }

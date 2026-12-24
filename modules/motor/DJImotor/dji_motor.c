@@ -112,18 +112,23 @@ static void DecodeDJIMotor(CANInstance *_instance)
     DJIMotorInstance *motor = (DJIMotorInstance *)_instance->id;
     motor->last_activity_ms = _instance->last_rx_ms;
     uint8_t *rxbuff = _instance->rx_buff;
-    if (_instance->rx_len != 8u || rxbuff[0] >= 0x20u)
-    {
-        motor->session_rx_cnt = 0;
-        return;
-    }
-
     DJI_Motor_Measure_s *measure = &motor->measure;
+    uint8_t invalid = _instance->rx_len != 8u || rxbuff[0] >= 0x20u;
+    if (invalid || _instance->last_rx_ms - motor->last_rx_ms > MOTOR_ONLINE_MAX_AGE_MS)
+    {
+        if (measure->first_frame_flag)
+            motor->position_lost = 1;
+        measure->first_frame_flag = 0;
+        measure->total_round = 0;
+        measure->total_angle = measure->speed_aps = 0.0f;
+        measure->real_current = 0;
+        motor->session_rx_cnt = 0;
+        if (invalid)
+            return;
+    }
     uint16_t raw_ecd = (uint16_t)(((uint16_t)rxbuff[0] << 8) | rxbuff[1]);
     DaemonReload(motor->daemon);
     motor->dt = DWT_GetDeltaT(&motor->feed_cnt);
-    if (_instance->last_rx_ms - motor->last_rx_ms > MOTOR_ONLINE_MAX_AGE_MS)
-        motor->session_rx_cnt = 0;
     motor->last_rx_ms = _instance->last_rx_ms;
     if (motor->session_rx_cnt < UINT32_MAX)
         ++motor->session_rx_cnt;
@@ -298,6 +303,7 @@ void DJIMotorResetSession(DJIMotorInstance *motor)
 
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
+    motor->position_lost = 0;
     motor->measure.first_frame_flag = 0;
     motor->measure.total_round = 0;
     motor->measure.total_angle = 0.0f;
@@ -409,7 +415,10 @@ void DJIMotorControl(void)
         group_slot_motor[group][num] = motor;
 
         /* 停止或所属分组未获分阶段发送许可时, 跳过 PID 计算并直接清槽 */
-        if (motor->stop_flag == MOTOR_STOP || !sender_tx_permit[group])
+        if (motor->stop_flag == MOTOR_STOP || !sender_tx_permit[group] ||
+            !DJIMotorIsOnline(motor, MOTOR_ONLINE_MAX_AGE_MS, MOTOR_ONLINE_MIN_FRAMES) ||
+            (motor->position_lost && motor->motor_settings.outer_loop_type == ANGLE_LOOP &&
+             motor->motor_settings.angle_feedback_source == MOTOR_FEED))
         {
             group_slot_cmd[group][num] = 0.0f;
             continue;

@@ -17,6 +17,8 @@ static volatile uint8_t video_seen;
 #define REMOTE_CONTROL_FRAME_SIZE 18u // 遥控器接收的buffer大小
 // 遥控器数据
 static RC_ctrl_t rc_ctrl[2];     //[0]:当前数据TEMP,[1]:上一次的数据LAST.用于按键持续按下和切换的判断
+/* 即使两个控制周期之间又来了好帧，也不能吞掉坏帧或短暂的急停。 */
+static volatile uint8_t rc_invalid, stop_pending;
 static uint8_t rc_init_flag = 0; // 遥控器初始化标志位
 
 // 遥控器拥有的串口实例,因为遥控器是单例,所以这里只有一个,就不封装了
@@ -66,6 +68,14 @@ static void VideoFrame(uint8_t *frame, uint16_t payload_len)
     video_seen = 1;
 }
 
+static void RejectVideoInput(void)
+{
+    video_seen = 0;
+    memset(&video_stream, 0, sizeof(video_stream));
+    if (switch_is_up(rc_ctrl[TEMP].rc.switch_left) && switch_is_down(rc_ctrl[TEMP].rc.switch_right))
+        stop_pending = 1;
+}
+
 static void VideoRxCallback(void)
 {
     RefereeStreamFeed(&video_stream, video_uart->recv_buff, video_uart->received_size, VideoFrame);
@@ -85,24 +95,34 @@ static uint8_t sbus_to_rc(const uint8_t *sbus_buf)
     rc_ctrl[TEMP].rc.rocker_l1 = (((sbus_buf[4] >> 1) | (sbus_buf[5] << 7)) & 0x07ff) - RC_CH_VALUE_OFFSET;                       //!< Channel 3
     rc_ctrl[TEMP].rc.dial = ((sbus_buf[16] | (sbus_buf[17] << 8)) & 0x07FF) - RC_CH_VALUE_OFFSET;                                 // 左侧拨轮
     if (abs(rc_ctrl[TEMP].rc.rocker_l_) > 660 || abs(rc_ctrl[TEMP].rc.rocker_l1) > 660 ||
-        abs(rc_ctrl[TEMP].rc.rocker_r_) > 660 || abs(rc_ctrl[TEMP].rc.rocker_r1) > 660)
-    {
-        rc_ctrl[TEMP].rc = rc_ctrl[LAST].rc;
+        abs(rc_ctrl[TEMP].rc.rocker_r_) > 660 || abs(rc_ctrl[TEMP].rc.rocker_r1) > 660 ||
+        abs(rc_ctrl[TEMP].rc.dial) > 660 || (sbus_buf[17] & 0xf8u))
         return 0;
-    }
-    if (abs(rc_ctrl[TEMP].rc.dial) > 660)
-        rc_ctrl[TEMP].rc.dial = 0;
     rc_ctrl[TEMP].rc.switch_left = left;
     rc_ctrl[TEMP].rc.switch_right = right;
     DecodeMouseKeys(rc_ctrl, sbus_buf + 6);
     return 1;
 }
 
+static void RejectControlInput(void)
+{
+    rc_invalid = 1;
+    stop_pending = 1;
+    memset(rc_ctrl, 0, sizeof(rc_ctrl));
+}
+
 static void RemoteControlRxCallback(void)
 {
-    if (rc_usart_instance->received_size == REMOTE_CONTROL_FRAME_SIZE &&
-        sbus_to_rc(rc_usart_instance->recv_buff))
-        DaemonReload(rc_daemon_instance);
+    if (rc_usart_instance->received_size != REMOTE_CONTROL_FRAME_SIZE ||
+        !sbus_to_rc(rc_usart_instance->recv_buff))
+    {
+        RejectControlInput();
+        return;
+    }
+    rc_invalid = 0;
+    if (switch_is_down(rc_ctrl[TEMP].rc.switch_left))
+        stop_pending = 1;
+    DaemonReload(rc_daemon_instance);
 }
 
 uint8_t RemoteControlRead(RC_ctrl_t *out)
@@ -111,6 +131,9 @@ uint8_t RemoteControlRead(RC_ctrl_t *out)
     __disable_irq();
     *out = rc_ctrl[TEMP];
     uint8_t valid = RemoteControlIsOnline();
+    if (stop_pending && !switch_is_down(out->rc.switch_left))
+        valid = 0;
+    stop_pending = 0;
 #if HEAVY_ENABLE_MOUSE_KEY && HEAVY_MOUSE_KEY_VIDEO
     if (switch_is_up(out->rc.switch_left) && switch_is_down(out->rc.switch_right))
     {
@@ -122,6 +145,8 @@ uint8_t RemoteControlRead(RC_ctrl_t *out)
     video_input[TEMP].mouse.x = video_input[TEMP].mouse.y = video_input[TEMP].mouse.z = 0;
 #endif
     rc_ctrl[TEMP].mouse.x = rc_ctrl[TEMP].mouse.y = rc_ctrl[TEMP].mouse.z = 0;
+    if (!valid)
+        memset(out, 0, sizeof(*out));
     __set_PRIMASK(mask);
     return valid;
 }
@@ -132,7 +157,7 @@ uint8_t RemoteControlRead(RC_ctrl_t *out)
  */
 static void RCLostCallback(void *id)
 {
-    // @todo 遥控器丢失的处理
+    stop_pending = 1;
     USARTServiceInit(rc_usart_instance); // 尝试重新启动接收
 }
 
@@ -143,6 +168,7 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle)
     conf.usart_handle = rc_usart_handle;
     conf.recv_buff_size = REMOTE_CONTROL_FRAME_SIZE;
     rc_usart_instance = USARTRegister(&conf);
+    rc_usart_instance->error_callback = RejectControlInput;
 
     // 进行守护进程的注册,用于定时检查遥控器是否正常工作
     // @todo 当前守护进程直接在这里注册,后续考虑将其封装到遥控器的初始化函数中,即可以让用户决定reload_count的值(是否有必要?)
@@ -160,6 +186,7 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle)
         .module_callback = VideoRxCallback,
     };
     video_uart = USARTRegister(&video);
+    video_uart->error_callback = RejectVideoInput;
 #endif
     rc_init_flag = 1;
     return (RC_ctrl_t *)&rc_ctrl;
@@ -167,7 +194,7 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle)
 
 uint8_t RemoteControlIsOnline(void)
 {
-    if (rc_init_flag)
+    if (rc_init_flag && !rc_invalid)
         return DaemonIsOnline(rc_daemon_instance);
     return 0;
 }

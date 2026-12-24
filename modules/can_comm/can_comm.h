@@ -41,6 +41,9 @@ typedef struct
     uint8_t update_flag;  // 数据更新标志位,当接收到新数据时,会将此标志位置1,调用CANCommGet()后会将此标志位置0
 
     DaemonInstance* comm_daemon;
+    uint32_t last_frame_ms;
+    uint32_t last_valid_ms;
+    uint8_t received;
 } CANCommInstance;
 #pragma pack()
 
@@ -88,5 +91,6 @@ void *CANCommGet(CANCommInstance *instance);
  * @return uint8_t 
  */
 uint8_t CANCommIsOnline(CANCommInstance *instance);
+uint8_t CANCommRead(CANCommInstance *instance, void *out, uint32_t max_age_ms);
 
 #endif // !CAN_COMM_H

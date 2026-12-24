@@ -2,6 +2,7 @@
 #define BSP_CAN_H
 
 #include <stdint.h>
+#include <string.h>
 #include "can.h"
 
 // 最多能够支持的CAN设备数 (重装共12台DJI + 1台DM4310 = 13台)
@@ -36,13 +37,28 @@ typedef struct _
     uint8_t rx_buff[8];            // 接收缓存,最大为8
     uint32_t rx_id;                // 接收id
     uint8_t rx_len;                // 接收长度,可能为0-8
-    uint32_t last_rx_ms;           // 最近一次收到有效帧的系统时间(ms)
+    uint32_t last_rx_ms;           // 最近一次收到匹配帧的系统时间(ms)
     uint32_t rx_cnt;               // 累计收到有效帧计数
     // 接收的回调函数,用于解析接收到的数据
     void (*can_module_callback)(struct _ *);
     void *id; // 使用can外设的模块指针(父子关系)
 } CANInstance;
 #pragma pack()
+
+/* 异常 DLC 仍记作总线活动，长度 0 令上层丢弃当前数据并中断连续验帧。 */
+static inline void CANDispatchRx(CANInstance *can, const uint8_t data[8], uint32_t dlc, uint32_t now)
+{
+    can->last_rx_ms = now;
+    can->rx_len = dlc <= sizeof(can->rx_buff) ? (uint8_t)dlc : 0u;
+    memset(can->rx_buff, 0, sizeof(can->rx_buff));
+    if (can->rx_len)
+    {
+        memcpy(can->rx_buff, data, can->rx_len);
+        ++can->rx_cnt;
+    }
+    if (can->can_module_callback)
+        can->can_module_callback(can);
+}
 
 /* CAN实例初始化结构体,将此结构体指针传入注册函数 */
 typedef struct

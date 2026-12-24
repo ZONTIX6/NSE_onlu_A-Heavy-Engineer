@@ -229,14 +229,7 @@ static void CANFIFOxCallback(CAN_HandleTypeDef *_hcan, uint32_t fifox)
         {
             if (_hcan == can_instance[i]->can_handle && rxconf.StdId == can_instance[i]->rx_id)
             {
-                can_instance[i]->rx_len = (uint8_t)rxconf.DLC;
-                can_instance[i]->last_rx_ms = now_ms;
-                can_instance[i]->rx_cnt++;
-                memcpy(can_instance[i]->rx_buff, can_rx_buff, rxconf.DLC);
-                if (can_instance[i]->can_module_callback != NULL)
-                {
-                    can_instance[i]->can_module_callback(can_instance[i]);
-                }
+                CANDispatchRx(can_instance[i], can_rx_buff, rxconf.DLC, now_ms);
                 break;
             }
         }

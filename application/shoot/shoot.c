@@ -27,6 +27,8 @@ static loader_mode_e last_load_mode = LOAD_STOP;
 
 static void StopShootMotors(void)
 {
+    hibernate_time_ms = dead_time_ms = 0.0f;
+    DJIMotorOuterLoop(loader, SPEED_LOOP);
     for (uint8_t i = 0; i < 3; ++i)
     {
         DJIMotorStop(shoot_motors[i]);
@@ -147,6 +149,13 @@ void ShootTask(void)
             absent_cnt++;
     }
 
+    // 失去连续性后先发布离线，待上层撤销运行命令再重建相对位置会话。
+    if (loader->position_lost)
+    {
+        online_mask &= ~4u;
+        if (shoot_cmd_recv.shoot_mode == SHOOT_STANDBY)
+            DJIMotorResetSession(loader);
+    }
     shoot_feedback_data.online_mask = online_mask;
     shoot_feedback_data.all_online = (online_mask == 0x07u) ? 1u : 0u;
     shoot_feedback_data.all_absent = (absent_cnt == 3u) ? 1u : 0u;

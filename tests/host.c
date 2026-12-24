@@ -6,11 +6,17 @@
 #include <string.h>
 #include "robot_def.h"
 #undef HEAVY_ENABLE_MOUSE_KEY
-#define HEAVY_ENABLE_MOUSE_KEY 1
+#define HEAVY_ENABLE_MOUSE_KEY TEST_MOUSE
+#undef HEAVY_ENABLE_SHOOT
+#define HEAVY_ENABLE_SHOOT TEST_SHOOT
+#undef HEAVY_ENABLE_GANTRY_SYNC
+#define HEAVY_ENABLE_GANTRY_SYNC TEST_SYNC
 #undef HEAVY_MOUSE_KEY_VIDEO
 #define HEAVY_MOUSE_KEY_VIDEO TEST_VIDEO
 #undef HEAVY_ENABLE_REFEREE
 #define HEAVY_ENABLE_REFEREE TEST_VIDEO
+#undef HEAVY_ENABLE_AUTO_HANDOVER
+#define HEAVY_ENABLE_AUTO_HANDOVER TEST_VIDEO
 
 typedef int UART_HandleTypeDef, CAN_HandleTypeDef, GPIO_TypeDef, GPIO_PinState;
 typedef struct { unsigned StdId, IDE, RTR, DLC; } CAN_TxHeaderTypeDef;
@@ -38,18 +44,47 @@ static uint32_t tick;
 static Heavy_Interlock_Input_s sample;
 #define ReadInterlockPins(out) (*(out) = sample)
 static CAN_Bus_Status_s fake_bus;
-static int tx_ok, attempts;
+static int tx_ok, attempts, enable_packets;
 uint8_t CANTransmitUs(CANInstance *can, uint32_t timeout)
 {
-    assert(can->tx_buff[7] == DM_CMD_RESET_MODE);
-    ++attempts;
+    if (can->tx_buff[7] == DM_CMD_RESET_MODE)
+        ++attempts;
+    if (can->tx_buff[7] == DM_CMD_MOTOR_MODE)
+        ++enable_packets;
     return tx_ok;
 }
-#define CANRegister(conf) NULL
+static CANInstance mock_can[16];
+static unsigned registered;
+static CANInstance *register_can(CAN_Init_Config_s *config)
+{
+    assert(registered < 16);
+    CANInstance *can = &mock_can[registered++];
+    can->id = config->id;
+    can->can_handle = config->can_handle;
+    can->rx_id = config->rx_id;
+    can->tx_id = config->tx_id;
+    can->can_module_callback = config->can_module_callback;
+    return can;
+}
+#define CANRegister(conf) register_can(conf)
+#define CANSetDLC(can, n) ((can)->txconf.DLC = (n))
+#if TEST_DUAL
+static void relay_board_frame(CANInstance *can)
+{
+    for (unsigned i = 0; i < registered; ++i)
+        if (mock_can[i].rx_id == can->tx_id && mock_can[i].can_handle != can->can_handle)
+            CANDispatchRx(&mock_can[i], can->tx_buff, can->txconf.DLC, tick);
+}
+#define CANTransmit(can, timeout) relay_board_frame(can)
+#else
+#define CANTransmit(can, timeout) ((void)0)
+#endif
+#define DWT_GetTimeline_ms() ((float)tick)
 #define CANAbortTxMailboxes(can) ((void)0)
 #define CANBusRecover(can) ((void)0)
 #define CANGetBusStatus(can) (&fake_bus)
-#define USARTRegister(conf) ((void)(conf), (USARTInstance *)0)
+static USARTInstance test_uart;
+#define USARTRegister(conf) ((void)(conf), &test_uart)
 #define USARTServiceInit(port) ((void)0)
 #define USARTSend(...) ((void)0)
 #define PIDInit(...) ((void)0)
@@ -62,17 +97,29 @@ uint8_t CANTransmitUs(CANInstance *can, uint32_t timeout)
 #define SubRegister(...) NULL
 #define PubPushMessage(...) ((void)0)
 #define SubGetMessage(...) ((void)0)
+#include "crc8.c"
+#include "can_comm.c"
 #include "dji_motor.c"
 #define idx dm_count
 #include "dmmotor.c"
 #undef idx
 #include "rm_referee.c"
 #include "remote_control.c"
+#if TEST_DUAL
+#undef ONE_BOARD
+#define GIMBAL_BOARD
+#endif
 #include "robot_cmd.c"
+#if TEST_DUAL
+#undef GIMBAL_BOARD
+#define CHASSIS_BOARD
+#endif
 #define arm_cos_f32 cosf
 #define arm_sin_f32 sinf
 #include "application/chassis/chassis.c"
 #include "application/gripper/gripper.c"
+#include "application/gantry/gantry.c"
+#include "application/shoot/shoot.c"
 
 static void test_power(void)
 {
@@ -137,10 +184,116 @@ static void test_feedback(void)
         tick += 200;
         assert(!DJIMotorIsOnline(&motor, 20, 10));
     }
+    uint8_t data[8] = {0x1f};
+    can.can_module_callback = DecodeDJIMotor;
+    CANDispatchRx(&can, data, 8, ++tick);
+    data[0] = 1;
+    tick += 200;
+    for (int i = 0; i < 10; ++i)
+        CANDispatchRx(&can, data, 8, ++tick);
+    assert(DJIMotorIsOnline(&motor, 20, 10) && motor.position_lost);
+    assert(fabsf(motor.measure.total_angle - 11.25f) < 0.001f);
+    can.rx_id = 0x201;
+    for (int dlc = 9; dlc <= 15; ++dlc)
+    {
+        CANDispatchRx(&can, data, dlc, ++tick);
+        assert(!can.rx_len && can.rx_id == 0x201 && !motor.session_rx_cnt);
+        assert(!DJIMotorIsAbsent(&motor, 100) && !motor.measure.first_frame_flag);
+    }
+    DJIMotorResetSession(&motor);
+    assert(!motor.position_lost);
     can.rx_len = 1;
     can.last_rx_ms = tick;
     DecodeDJIMotor(&can);
     assert(!motor.session_rx_cnt && !DJIMotorIsAbsent(&motor, 100));
+}
+
+static void test_position_recovery(void)
+{
+    static DJIMotorInstance motors[7];
+    for (int i = 0; i < 7; ++i)
+    {
+        motors[i].session_rx_cnt = 10;
+        motors[i].last_rx_ms = tick;
+        motors[i].measure.total_angle = 300;
+        if (i < 4)
+            gantry_motors[i] = &motors[i];
+        else
+            shoot_motors[i - 4] = &motors[i];
+    }
+    gantry_xl = gantry_motors[0];
+    gantry_xr = gantry_motors[1];
+    gantry_zl = gantry_motors[2];
+    gantry_zr = gantry_motors[3];
+    gantry_cmd_recv.gantry_mode = GANTRY_HOLD;
+    gantry_cmd_recv.reference_valid = 1;
+    GantryTask();
+    assert(!gantry_feedback_data.referenced);
+    gantry_cmd_recv.reference_valid = 0;
+    GantryTask();
+    gantry_xl->measure.speed_aps = 200;
+    gantry_cmd_recv.reference_valid = 1;
+    GantryTask();
+    assert(!gantry_feedback_data.referenced);
+    gantry_xl->measure.speed_aps = 0;
+    GantryTask();
+    assert(gantry_feedback_data.referenced && !gantry_feedback_data.x_skew_deg);
+    gantry_xr->position_lost = 1;
+    GantryTask();
+    assert(!gantry_feedback_data.referenced);
+#if TEST_SYNC
+    assert(gantry_xl->stop_flag == MOTOR_STOP && gantry_xr->stop_flag == MOTOR_STOP);
+#endif
+    gantry_cmd_recv.reference_valid = 0;
+    GantryTask();
+    gantry_cmd_recv.reference_valid = 1;
+    GantryTask();
+    assert(gantry_feedback_data.referenced);
+#if TEST_SYNC
+    gantry_zr->measure.total_angle += GANTRY_Z_MAX_SKEW_DEG + 1;
+    GantryTask();
+    assert(gantry_feedback_data.sync_fault && gantry_zr->stop_flag == MOTOR_STOP);
+#endif
+    friction_l = shoot_motors[0];
+    friction_r = shoot_motors[1];
+    loader = shoot_motors[2];
+    loader->position_lost = 1;
+    loader->motor_controller.pid_ref = 720;
+    loader->stop_flag = MOTOR_ENALBED;
+    loader->motor_settings.outer_loop_type = ANGLE_LOOP;
+    shoot_cmd_recv.shoot_mode = SHOOT_ON;
+    ShootTask();
+    assert(!shoot_feedback_data.all_online && !loader->motor_controller.pid_ref &&
+           loader->stop_flag == MOTOR_STOP && loader->motor_settings.outer_loop_type == SPEED_LOOP);
+    shoot_cmd_recv.shoot_mode = SHOOT_STANDBY;
+    ShootTask();
+    assert(!loader->position_lost && !loader->session_rx_cnt);
+}
+
+static void test_link(void)
+{
+    assert(BOARD_LINK_GIMBAL_CAN == &hcan2 && BOARD_LINK_CHASSIS_CAN == &hcan1);
+    DaemonInstance alive = {.temp_count = 1};
+    CANComm_Init_Config_s cfg = {.recv_data_len = sizeof(Chassis_Ctrl_Cmd_s)};
+    CANCommInstance *comm = CANCommInit(&cfg);
+    comm->comm_daemon = &alive;
+    Chassis_Ctrl_Cmd_s in = {.clear_fault_req = 1}, out = {0};
+    assert(!CANCommRead(comm, &out, BOARD_LINK_MAX_AGE_MS));
+    uint8_t data[sizeof(in) + 4] = {CAN_COMM_HEADER, sizeof(in)};
+    memcpy(data + 2, &in, sizeof(in));
+    data[sizeof(in) + 2] = crc_8(data + 2, sizeof(in));
+    data[sizeof(in) + 3] = CAN_COMM_TAIL;
+    CANDispatchRx(comm->can_ins, data, 1, ++tick);
+    assert(!comm->recv_state);
+    CANDispatchRx(comm->can_ins, data, 8, ++tick);
+    CANDispatchRx(comm->can_ins, data, 15, ++tick);
+    assert(!comm->recv_state && !comm->received);
+    for (size_t i = 0; i < sizeof(data); i += 8)
+        CANDispatchRx(comm->can_ins, data + i, sizeof(data) - i > 8 ? 8 : sizeof(data) - i, ++tick);
+    assert(CANCommRead(comm, &out, BOARD_LINK_MAX_AGE_MS) && out.clear_fault_req);
+    tick += BOARD_LINK_MAX_AGE_MS + 1;
+    assert(!CANCommRead(comm, &out, BOARD_LINK_MAX_AGE_MS) && !out.clear_fault_req);
+    free(comm);
 }
 
 static void test_disable(void)
@@ -155,7 +308,7 @@ static void test_disable(void)
     {
         GripperTask();
         DMMotorControl();
-        tick += DM_DISABLE_RETRY_MS;
+        tick += DM_COMMAND_RETRY_MS;
     }
     assert(attempts == 6 && motor.disable_fault && motor.driver_enabled);
     can.rx_buff[0] = 1;
@@ -175,6 +328,49 @@ static void test_disable(void)
     assert(gripper_feedback_data.disable_confirmed && !gripper_feedback_data.driver_enabled);
     DMMotorResetSession(&motor);
     assert(!motor.disable_confirmed);
+    gripper_cmd_recv.gripper_mode = GRIPPER_ZERO_TORQUE;
+    GripperTask();
+    for (int i = 0; i < 10; ++i)
+        DMMotorControl();
+    assert(!enable_packets);
+    gripper_cmd_recv.gripper_mode = GRIPPER_CLOSE;
+    GripperTask();
+    DMMotorControl();
+    assert(enable_packets == 1 && motor.driver_enable_pending);
+    gripper_cmd_recv.gripper_mode = GRIPPER_ZERO_TORQUE;
+    GripperTask();
+    tick += 40;
+    DMMotorControl();
+    assert(enable_packets == 1 && !motor.driver_enable_pending);
+    enable_packets = 0;
+    gripper_cmd_recv.gripper_mode = GRIPPER_CLOSE;
+    for (int i = 0; i < 60; ++i)
+    {
+        GripperTask();
+        DMMotorControl();
+        tick += 2;
+        assert(enable_packets <= 1 + i / 10);
+    }
+    assert(enable_packets == 5 && gripper_feedback_data.enable_fault);
+    can.rx_buff[0] = 0x11;
+    for (int i = 0; i < 3; ++i)
+    {
+        can.last_rx_ms = ++tick;
+        DMMotorDecode(&can);
+    }
+    GripperTask();
+    DMMotorControl();
+    assert(motor.enable_fault && motor.work_state == DM_WORK_ZERO_TORQUE);
+    gripper_cmd_recv.gripper_mode = GRIPPER_ZERO_TORQUE;
+    gripper_cmd_recv.reset_enable_fault = 1;
+    GripperTask();
+    gripper_cmd_recv.gripper_mode = GRIPPER_CLOSE;
+    GripperTask();
+    DMMotorControl();
+    assert(!motor.enable_fault && motor.work_state == DM_WORK_ACTIVE);
+    tick += 51;
+    DMMotorControl();
+    assert(motor.enable_fault && motor.work_state == DM_WORK_ZERO_TORQUE);
     gripper_dm = NULL;
     dm_motor_instance[0] = NULL;
     dm_count = 0;
@@ -198,6 +394,8 @@ static void test_input(void)
     uart.received_size = 17;
     RemoteControlRxCallback();
     assert(!RemoteControlIsOnline());
+    RC_ctrl_t invalid;
+    assert(!RemoteControlRead(&invalid));
     uart.received_size = 18;
     RemoteControlRxCallback();
     assert(RemoteControlIsOnline() && rc_ctrl[0].mouse.x == -1 && rc_ctrl[0].mouse.z == 1);
@@ -274,12 +472,134 @@ static void test_chassis(void)
 #endif
 }
 
+static void dbus(uint8_t left, uint8_t right, int y, int dial)
+{
+    y += 1024;
+    dial += 1024;
+    uint8_t packet[18] = {0, 4 | ((y & 31) << 3), (y >> 5) & 63, 0, 1,
+                          8 | (left << 6) | (right << 4)};
+    packet[16] = (uint8_t)dial;
+    packet[17] = dial >> 8;
+    memcpy(rc_usart_instance->recv_buff, packet, sizeof(packet));
+    rc_usart_instance->received_size = sizeof(packet);
+    RemoteControlRxCallback();
+}
+
+static void cycle(void)
+{
+    tick += 5;
+    RobotCMDTask();
+}
+
+static void reset_operator(void)
+{
+    dbus(RC_SW_DOWN, RC_SW_MID, 0, 0);
+    cycle();
+    assert(robot_state == ROBOT_STOP && chassis_cmd_send.clear_fault_req);
+    dbus(RC_SW_MID, RC_SW_MID, 0, 0);
+    cycle();
+    assert(robot_state == ROBOT_READY);
+}
+
+static void test_command_faults(void)
+{
+    chassis_fetch_data.all_wheels_online = chassis_fetch_data.is_stationary = 1;
+    chassis_fetch_data.referee_online = chassis_fetch_data.power_mgmt_gimbal_out = 1;
+    chassis_fetch_data.power_mgmt_chassis_out = 1;
+    dbus(RC_SW_MID, RC_SW_MID, 500, 0);
+    cycle();
+    assert(robot_state == ROBOT_STOP);
+    reset_operator();
+    dbus(RC_SW_MID, RC_SW_MID, 500, 0);
+    cycle();
+    assert(chassis_cmd_send.vx == 5000);
+    RejectControlInput();
+    cycle();
+    assert(robot_state == ROBOT_STOP && !chassis_cmd_send.clear_fault_req);
+    reset_operator();
+    dbus(RC_SW_MID, RC_SW_MID, 500, 0);
+    cycle();
+    assert(chassis_cmd_send.vx == 5000);
+    dbus(RC_SW_DOWN, RC_SW_MID, 661, 0);
+    cycle();
+    assert(robot_state == ROBOT_STOP && chassis_cmd_send.vx == 0 && !chassis_cmd_send.clear_fault_req);
+    dbus(RC_SW_MID, RC_SW_MID, 500, 0);
+    cycle();
+    assert(robot_state == ROBOT_STOP);
+    reset_operator();
+    dbus(RC_SW_MID, RC_SW_MID, 500, 0);
+    rc_usart_instance->received_size = 12;
+    RemoteControlRxCallback();
+    dbus(RC_SW_MID, RC_SW_MID, 500, 0);
+    cycle();
+    assert(robot_state == ROBOT_STOP && chassis_cmd_send.vx == 0);
+    reset_operator();
+    dbus(RC_SW_UP, RC_SW_MID, 0, 400);
+    cycle();
+    assert(gripper_cmd_send.gripper_mode == GRIPPER_CLOSE);
+    rc_daemon_instance->temp_count = 0;
+    cycle();
+    dbus(RC_SW_MID, RC_SW_MID, 0, 0);
+    cycle();
+    assert(robot_state == ROBOT_STOP && gripper_cmd_send.gripper_mode != GRIPPER_CLOSE);
+    reset_operator();
+    assert(gripper_cmd_send.gripper_mode != GRIPPER_CLOSE);
+}
+
+static void test_dock(void)
+{
+    dbus(RC_SW_DOWN, RC_SW_MID, 0, 0);
+    dbus(RC_SW_MID, RC_SW_MID, 500, 0);
+    cycle();
+    assert(robot_state == ROBOT_STOP);
+    dbus(RC_SW_DOWN, 0, 0, 0);
+    cycle();
+    assert(!chassis_cmd_send.clear_fault_req);
+    dbus(RC_SW_DOWN, RC_SW_MID, 0, 661);
+    cycle();
+    assert(!chassis_cmd_send.clear_fault_req);
+    dbus(RC_SW_DOWN, RC_SW_MID, 0, 0);
+    cycle();
+    dbus(RC_SW_MID, RC_SW_MID, 500, 0);
+    cycle();
+    assert(robot_state == ROBOT_STOP);
+    reset_operator();
+    dbus(RC_SW_UP, RC_SW_MID, 0, 400);
+    cycle();
+    sample.seat_left = 1;
+    dbus(RC_SW_UP, RC_SW_MID, 0, -400);
+    cycle();
+    assert(DockDetected() && gripper_cmd_send.gripper_mode == GRIPPER_CLOSE);
+    sample.seat_left = 0;
+    for (int i = 0; i < 5; ++i)
+        cycle();
+    assert(DockDetected() && gripper_cmd_send.gripper_mode == GRIPPER_CLOSE);
+    sample.dock_clear = 1;
+    for (int i = 0; i < 4; ++i)
+        cycle();
+    assert(!DockDetected() && gripper_cmd_send.gripper_mode == GRIPPER_CLOSE);
+    dbus(RC_SW_UP, RC_SW_MID, 0, 0);
+    cycle();
+    dbus(RC_SW_UP, RC_SW_MID, 0, -400);
+    cycle();
+    assert(gripper_cmd_send.gripper_mode == GRIPPER_OPEN);
+    dbus(RC_SW_UP, RC_SW_MID, 0, 0);
+    sample.lock_closed = 1;
+    cycle();
+    assert(gripper_cmd_send.gripper_mode == GRIPPER_ZERO_TORQUE);
+    sample = (Heavy_Interlock_Input_s){0};
+    gripper_fetch_data.enable_fault = 1;
+    cycle();
+    assert(robot_state == ROBOT_STOP && !gripper_cmd_send.reset_enable_fault);
+    gripper_fetch_data.enable_fault = 0;
+    reset_operator();
+}
+
 static void sample_cycles(int count)
 {
     while (count--)
     {
-        tick += 5;
-        UpdateStageMachine();
+        cycle();
     }
 }
 
@@ -289,10 +609,25 @@ static void test_handover(void)
     chassis_fetch_data.referee_online = chassis_fetch_data.power_mgmt_gimbal_out = 1;
     chassis_fetch_data.power_mgmt_shooter_out = 1;
     gripper_desired_hold_mode = GRIPPER_CLOSE;
-    gantry_fetch_data.all_online = shoot_fetch_data.all_absent = 1;
+    gantry_fetch_data.referenced = gantry_fetch_data.all_online = shoot_fetch_data.all_absent = 1;
     gripper_fetch_data.online = gripper_fetch_data.driver_enabled = gripper_fetch_data.error_state = 1;
     rc_data.rc.switch_left = RC_SW_UP;
     input_valid = 1;
+#if !TEST_SHOOT
+    unsigned start = registered;
+    MonitorFBranch();
+    assert(registered == start + 3);
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        CANInstance *can = &mock_can[start + i];
+        assert(can->can_handle == &hcan1 && can->rx_id == 0x205 + i);
+        CANDispatchRx(can, (uint8_t[8]){0}, 8, tick);
+        sample_cycles(19);
+        assert(!shoot_fetch_data.all_absent);
+    }
+    cycle();
+    assert(shoot_fetch_data.all_absent);
+#endif
     RobotCMDRequestStage(STAGE_CHECK_RELEASE);
     sample_cycles(4);
     assert(current_stage == STAGE_GRAB_CARRY);
@@ -302,19 +637,68 @@ static void test_handover(void)
     assert(current_stage == STAGE_GRAB_CARRY);
     sample_cycles(1);
     assert(current_stage == STAGE_CHECK_RELEASE && !ReleaseAllowed());
-    sample.g_branch_ok = sample.operator_release_permit = sample.gantry_stowed_locked = 1;
+    sample.gantry_motion_clear = 0;
+    sample.g_branch_ok = sample.operator_release_permit = 1;
     gimbal_fetch_data.pitch_online = 1;
     sample_cycles(5);
     assert(ReleaseAllowed());
-    gripper_desired_hold_mode = GRIPPER_OPEN;
     gripper_fetch_data.position_rad = GRIPPER_CLOSE_POS_RAD;
+    dbus(RC_SW_UP, RC_SW_MID, 500, 0);
+    cycle();
+    assert(gantry_cmd_send.gantry_mode == GANTRY_HOLD && !gantry_cmd_send.x_vel_aps);
+#if TEST_MOUSE
+    dbus(RC_SW_UP, RC_SW_DOWN, 0, 0);
+#if TEST_VIDEO
+    video_ms = tick;
+    video_input[0].key[0].q = 1;
+#else
+    rc_ctrl[0].key[0].q = 1;
+#endif
+    cycle();
+    assert(robot_state == ROBOT_READY && gantry_cmd_send.gantry_mode == GANTRY_HOLD && !gantry_cmd_send.x_vel_aps);
+#endif
+    dbus(RC_SW_UP, RC_SW_MID, 500, -400);
+    cycle();
+    assert(gripper_cmd_send.gripper_mode == GRIPPER_OPEN && !gantry_cmd_send.x_vel_aps);
     RobotCMDRequestStage(STAGE_HANDOVER_CONFIRM);
     sample_cycles(1);
     assert(current_stage == STAGE_CHECK_RELEASE);
     gripper_fetch_data.position_rad = GRIPPER_OPEN_POS_RAD;
+    cycle();
+    assert(!gantry_cmd_send.x_vel_aps);
+    sample.gantry_motion_clear = 1;
+    sample_cycles(4);
+    assert(!gantry_cmd_send.x_vel_aps);
+    dbus(RC_SW_UP, RC_SW_MID, 0, 0);
+    cycle();
+    dbus(RC_SW_UP, RC_SW_MID, 500, 0);
+    cycle();
+    assert(gantry_cmd_send.gantry_mode == GANTRY_MANUAL && gantry_cmd_send.x_vel_aps > 0);
+    sample.gantry_motion_clear = 0;
+    cycle();
+    assert(!gantry_cmd_send.x_vel_aps);
+    sample.operator_release_permit = 0;
+    cycle();
+    assert(robot_state == ROBOT_STOP && gripper_cmd_send.gripper_mode == GRIPPER_ZERO_TORQUE);
+    sample.operator_release_permit = 1;
+    sample_cycles(4);
+    assert(robot_state == ROBOT_STOP);
+    reset_operator();
+    dbus(RC_SW_UP, RC_SW_MID, 0, -400);
+    cycle();
+    assert(gripper_cmd_send.gripper_mode == GRIPPER_OPEN);
+    sample.gantry_stowed_locked = sample.gantry_motion_clear = 1;
+    dbus(RC_SW_UP, RC_SW_MID, 0, 0);
+    sample_cycles(4);
     RobotCMDRequestStage(STAGE_HANDOVER_CONFIRM);
     sample_cycles(1);
     assert(current_stage == STAGE_HANDOVER_CONFIRM);
+    sample.operator_release_permit = 0;
+    cycle();
+    assert(robot_state == ROBOT_STOP && current_stage == STAGE_HANDOVER_CONFIRM);
+    sample.operator_release_permit = 1;
+    sample_cycles(4);
+    reset_operator();
     sample.gantry_power_off_confirmed = 1;
     gantry_fetch_data.all_online = gripper_fetch_data.driver_enabled = 0;
     gantry_fetch_data.all_absent = 1;
@@ -325,12 +709,28 @@ static void test_handover(void)
     sample_cycles(1);
     assert(current_stage == STAGE_HANDOVER_CONFIRM);
     sample.lock_closed = 1;
+    sample.operator_release_permit = 0;
     sample_cycles(4);
+    assert(current_stage == STAGE_HANDOVER_CONFIRM && robot_state == ROBOT_STOP);
+    sample.operator_release_permit = 1;
+    sample_cycles(4);
+    assert(current_stage == STAGE_HANDOVER_CONFIRM);
+    reset_operator();
     assert(current_stage == STAGE_MOUNTED_RUN);
+    dbus(RC_SW_MID, RC_SW_MID, 550, 0);
+    cycle();
+    assert(chassis_cmd_send.vx == 5500);
+    sample.gantry_power_off_confirmed = 0;
+    cycle();
+    sample.gantry_power_off_confirmed = 1;
+    sample_cycles(4);
+    assert(robot_state == ROBOT_STOP && chassis_cmd_send.vx == 0);
+    reset_operator();
     sample.f_power_off_confirmed = shoot_fetch_data.all_absent = 0;
     sample.f_branch_ok = sample.speed_module_online = sample.operator_turret_arm = 1;
     shoot_fetch_data.all_online = 1;
     sample_cycles(4);
+#if TEST_MOUSE
     rc_data.key[0].g = 0;
     MouseKeySet();
     rc_data.key[0].g = 1;
@@ -355,28 +755,120 @@ static void test_handover(void)
     sample_cycles(4);
     MouseKeySet();
     assert(shoot_cmd_send.friction_mode == FRICTION_OFF);
+#endif
 #if TEST_VIDEO
     chassis_fetch_data.referee_online = 0;
     assert(!MountedSafe());
     chassis_fetch_data.referee_online = 1;
 #endif
+#if !TEST_SHOOT
+    assert(!FrictionRequested(0, 1));
+#endif
     RobotCMDRequestStage(STAGE_UNMOUNT_PREP);
     sample_cycles(25);
     assert(current_stage == STAGE_UNMOUNT_PREP);
-    sample.f_branch_ok = 0;
     sample.f_power_off_confirmed = shoot_fetch_data.all_absent = 1;
+    sample_cycles(5);
+    assert(!FBranchOff() && current_stage == STAGE_UNMOUNT_PREP);
+    sample.f_branch_ok = 0;
     sample_cycles(4);
-    assert(current_stage == STAGE_GRAB_CARRY && pending_reset_gantry && pending_reset_gripper);
+    assert(current_stage == STAGE_REACQUIRE && gantry_cmd_send.reset_session && gripper_cmd_send.reset_session);
+    sample.gantry_stowed_locked = sample.gantry_power_off_confirmed = 0;
+    gantry_fetch_data.all_absent = gripper_fetch_data.disable_confirmed = 0;
+    gantry_fetch_data.all_online = 1;
+    dbus(RC_SW_UP, RC_SW_MID, 500, -400);
+    cycle();
+    assert(gripper_cmd_send.gripper_mode != GRIPPER_OPEN && !gantry_cmd_send.x_vel_aps);
+    sample.gantry_reference_valid = gantry_fetch_data.referenced = 1;
+    sample_cycles(4);
+    assert(gripper_cmd_send.gripper_mode != GRIPPER_OPEN);
+    dbus(RC_SW_UP, RC_SW_MID, 0, 0);
+    cycle();
+    dbus(RC_SW_UP, RC_SW_MID, 500, -400);
+    cycle();
+    assert(gripper_cmd_send.gripper_mode == GRIPPER_OPEN && !gantry_cmd_send.x_vel_aps);
+    gripper_fetch_data.driver_enabled = 1;
+    dbus(RC_SW_UP, RC_SW_MID, 0, 0);
+    cycle();
+    dbus(RC_SW_UP, RC_SW_MID, 500, 0);
+    cycle();
+    assert(gantry_cmd_send.x_vel_aps > 0);
+    dbus(RC_SW_UP, RC_SW_MID, 0, 400);
+    cycle();
+    assert(gripper_cmd_send.gripper_mode == GRIPPER_CLOSE && !gantry_cmd_send.x_vel_aps);
+    dbus(RC_SW_MID, RC_SW_MID, 0, 0);
+    RobotCMDRequestStage(STAGE_GRAB_CARRY);
+    cycle();
+    assert(current_stage == STAGE_REACQUIRE);
+    sample.pickup_grip_confirmed = 1;
+    sample_cycles(4);
+    assert(current_stage == STAGE_REACQUIRE);
+    RobotCMDRequestStage(STAGE_GRAB_CARRY);
+    cycle();
+    assert(current_stage == STAGE_GRAB_CARRY && !gantry_cmd_send.reset_session &&
+           gripper_cmd_send.gripper_mode == GRIPPER_CLOSE);
+    RobotCMDRequestStage(STAGE_CHECK_RELEASE);
+    cycle();
+    assert(current_stage == STAGE_GRAB_CARRY);
 }
+
+#if TEST_DUAL
+static void test_dual(void)
+{
+    static DaemonInstance feedback, command;
+    RobotCMDInit();
+    ChassisInit();
+    test_input();
+    cmd_can_comm->comm_daemon = &feedback;
+    chassis_can_comm->comm_daemon = &command;
+    assert(cmd_can_comm->can_ins->can_handle == &hcan2 && chassis_can_comm->can_ins->can_handle == &hcan1);
+    for (int i = 0; i < 4; ++i)
+    {
+        wheel_motors[i]->session_rx_cnt = 10;
+        wheel_motors[i]->last_rx_ms = tick;
+    }
+    ChassisTask();
+    assert(chassis_fault_latched);
+    dbus(RC_SW_DOWN, RC_SW_MID, 0, 0);
+    cycle();
+    ChassisTask();
+    assert(!chassis_fault_latched && chassis_cmd_recv.clear_fault_req);
+    dbus(RC_SW_MID, RC_SW_MID, 0, 0);
+    cycle();
+    ChassisTask();
+    assert(robot_state == ROBOT_READY);
+    dbus(RC_SW_MID, RC_SW_MID, 500, 0);
+    cycle();
+    ChassisTask();
+    assert(chassis_cmd_recv.vx == 5000 && motor_rf->stop_flag == MOTOR_ENALBED);
+    tick += BOARD_LINK_MAX_AGE_MS + 1;
+    for (int i = 0; i < 4; ++i)
+        wheel_motors[i]->last_rx_ms = tick;
+    chassis_cmd_recv.clear_fault_req = 1;
+    ChassisTask();
+    assert(!chassis_cmd_recv.clear_fault_req && chassis_fault_latched && motor_rf->stop_flag == MOTOR_STOP);
+    cycle();
+    assert(robot_state == ROBOT_STOP && !chassis_cmd_send.vx);
+    puts("PASS: dual-board CAN round trip, stale commands and fault latch");
+}
+#endif
 
 int main(void)
 {
+#if TEST_DUAL
+    test_dual();
+    return 0;
+#endif
     test_power();
     test_feedback();
+    test_position_recovery();
+    test_link();
     test_disable();
     test_input();
     test_chassis();
+    test_command_faults();
+    test_dock();
     test_handover();
-    printf("PASS: power, CAN, DM, serial, interlocks, rearm (video=%d)\n", TEST_VIDEO);
+    printf("PASS: power, CAN, DM, serial, interlocks, rearm (mouse=%d video=%d shoot=%d sync=%d)\n", TEST_MOUSE, TEST_VIDEO, TEST_SHOOT, TEST_SYNC);
     return 0;
 }

@@ -32,6 +32,10 @@
 #error You must define one board type: ONE_BOARD, CHASSIS_BOARD, or GIMBAL_BOARD.
 #endif
 
+/* 双板仅连接云台板 CAN2 与底盘板 CAN1，隔离两组 0x200 电机。 */
+#define BOARD_LINK_MAX_AGE_MS 20u
+#define BOARD_LINK_GIMBAL_CAN (&hcan2)
+#define BOARD_LINK_CHASSIS_CAN (&hcan1)
 /* 双板 CANComm 通信 ID (不与 DJI 0x201~0x208 及 DM 0x001/0x011 冲突) */
 #define BOARD_CAN_COMM_CHASSIS_TX_ID 0x311u
 #define BOARD_CAN_COMM_GIMBAL_TX_ID 0x312u
@@ -100,6 +104,7 @@
 #define GANTRY_Z_MAX_APS 9000.0f   // Z 轴最大目标转速 (deg/s, 约 1500 rpm)
 #define GANTRY_X_MAX_SKEW_DEG 360.0f
 #define GANTRY_Z_MAX_SKEW_DEG 180.0f
+#define GANTRY_REFERENCE_MAX_APS 30.0f // 回零确认时四台转子的静止阈值，需标定
 
 /* 夹爪 DM4310 MIT 参数 (实车标定后修改) */
 #define GRIPPER_OPEN_POS_RAD 0.0f
@@ -141,7 +146,8 @@ typedef enum
     STAGE_CHECK_RELEASE,    // 阶段1: 接口检查/松爪/收回 (CAN1: 0x200 + 0x1FF零输出检0x208; CAN2: 停车 + DM)
     STAGE_HANDOVER_CONFIRM, // 阶段2: 交接确认 (CAN1: 停0x200等龙门架退网, 保0x1FF零输出; CAN2: 四轮 + DM禁能停发)
     STAGE_MOUNTED_RUN,      // 阶段3: 装好运行 (CAN1: 仅0x1FF控U5/U6/U7+GM6020; CAN2: 仅四轮0x200)
-    STAGE_UNMOUNT_PREP,     // 阶段4: 反向拆卸准备 (停上装、验证U5/U6/U7退网后切回 STAGE_GRAB_CARRY)
+    STAGE_UNMOUNT_PREP,     // 阶段4: 反向拆卸准备 (停上装、验证U5/U6/U7退网)
+    STAGE_REACQUIRE,        // 阶段5: 重建基准，张爪接近，确认抓牢
 } Heavy_Stage_e;
 
 /* 底盘模式 */
@@ -166,7 +172,7 @@ typedef enum
 typedef enum
 {
     GRIPPER_TX_OFF = 0,  // 驱动器禁能并停止周期 CAN2 交互
-    GRIPPER_ZERO_TORQUE, // 驱动器使能但发零力矩 MIT 帧
+    GRIPPER_ZERO_TORQUE, // 取消待使能，仅发零力矩 MIT 帧
     GRIPPER_OPEN,        // 松爪/张开目标位
     GRIPPER_CLOSE,       // 闭合抓取目标位
     GRIPPER_MANUAL,      // 手动控制目标位/力矩
@@ -221,6 +227,10 @@ typedef struct
     uint8_t speed_module_online;        // 官方 42mm 测速模块在线
     uint8_t gantry_power_off_confirmed; // 龙门架专用支路已断电且电压下降确认
     uint8_t gantry_stowed_locked;       // 龙门架已退让收妥并机械锁止
+    uint8_t dock_clear;               // 独立确认完全脱离接口
+    uint8_t gantry_motion_clear;       // 退让/接近安全间隙
+    uint8_t gantry_reference_valid;    // 本次上电已完成物理回零，基准持续可信
+    uint8_t pickup_grip_confirmed;     // 独立确认反向接取抓牢
     uint8_t operator_release_permit;    // 操作手允许松爪
     uint8_t operator_turret_arm;        // 操作手人工使能上装
     uint8_t operator_stage_advance;     // 操作手触发阶段推进
@@ -243,6 +253,7 @@ typedef struct
     float x_vel_aps; // X 轴目标转子角速度 (deg/s)
     float z_vel_aps; // Z 轴目标转子角速度 (deg/s)
     gantry_mode_e gantry_mode;
+    uint8_t reference_valid;
     uint8_t reset_session; // 重新上电时清除旧会话多圈与 PID 历史
 } Gantry_Ctrl_Cmd_s;
 
@@ -254,6 +265,7 @@ typedef struct
     float kp;
     float kd;
     uint8_t reset_session;
+    uint8_t reset_enable_fault;
     uint8_t clear_error_req;
 } Gripper_Ctrl_Cmd_s;
 
@@ -295,6 +307,7 @@ typedef struct
     uint8_t online_mask; // bit0=XL, bit1=XR, bit2=ZL, bit3=ZR
     uint8_t all_online;  // 四台均满足新鲜度与帧数要求
     uint8_t all_absent;  // 四台均已持续消失(交接确认必需)
+    uint8_t referenced;
     uint8_t sync_fault;  // 双侧超差故障
     float x_skew_deg;
     float z_skew_deg;
@@ -305,6 +318,7 @@ typedef struct
     uint8_t online;
     uint8_t driver_enabled;
     uint8_t disable_confirmed;
+    uint8_t enable_fault;
     uint8_t disable_fault;
     uint8_t error_state;
     float position_rad;

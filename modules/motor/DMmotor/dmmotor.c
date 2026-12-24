@@ -8,8 +8,8 @@
 #include <stdlib.h>
 
 #define DM_TX_TIMEOUT_US 200u
-#define DM_DISABLE_RETRY_MS 20u
-#define DM_DISABLE_FAULT_ATTEMPTS 5u
+#define DM_COMMAND_RETRY_MS 20u
+#define DM_COMMAND_ATTEMPTS 5u
 #define DM_FEEDBACK_TIMEOUT_MS 50u
 
 static uint8_t idx = 0;
@@ -37,19 +37,28 @@ static uint8_t DMMotorSendSpecialCmd(DMMotor_Mode_e cmd, DMMotorInstance *motor)
 
 static void DMMotorDecode(CANInstance *motor_can)
 {
-    if (motor_can->rx_len != 8u)
-        return;
 
     uint8_t *rxbuff = motor_can->rx_buff;
     DMMotorInstance *motor = (DMMotorInstance *)motor_can->id;
     DM_Motor_Measure_s *measure = &motor->measure;
 
-    if ((rxbuff[0] & 0x0fu) != (motor_can->tx_id & 0x0fu))
-        return;
-    if (motor_can->last_rx_ms - motor->last_rx_ms > DM_FEEDBACK_TIMEOUT_MS)
+    uint8_t invalid = motor_can->rx_len != 8u || (rxbuff[0] & 0x0fu) != (motor_can->tx_id & 0x0fu);
+    if (invalid || motor_can->last_rx_ms - motor->last_rx_ms > DM_FEEDBACK_TIMEOUT_MS)
+    {
+        if (motor->work_state == DM_WORK_ACTIVE && !motor->driver_enable_pending)
+            motor->enable_fault = 1;
         motor->session_rx_cnt = 0;
+        motor->driver_enabled = 0;
+        if (invalid)
+        {
+            motor->disable_confirmed = 0;
+            return;
+        }
+    }
     DaemonReload(motor->daemon);
     motor->last_rx_ms = motor_can->last_rx_ms;
+    if (measure->state != (rxbuff[0] >> 4))
+        motor->session_rx_cnt = 0;
     if (motor->session_rx_cnt < UINT32_MAX)
         motor->session_rx_cnt++;
 
@@ -57,6 +66,16 @@ static void DMMotorDecode(CANInstance *motor_can)
     measure->state = (rxbuff[0] >> 4) & 0x0Fu;
 
     motor->driver_enabled = (measure->state == 1u);
+    if (motor->driver_enable_pending && measure->state == 1u)
+    {
+        if (motor->enable_attempts >= DM_COMMAND_ATTEMPTS &&
+            motor->last_rx_ms - motor->enable_attempt_ms >= DM_COMMAND_RETRY_MS)
+            motor->enable_fault = 1;
+        motor->driver_enable_pending = 0;
+    }
+    if (motor->work_state == DM_WORK_ACTIVE && !motor->driver_enabled &&
+        (!motor->driver_enable_pending || measure->state > 1u))
+        motor->enable_fault = 1;
     if (measure->state != 0u)
         motor->disable_confirmed = 0;
     else if (motor->work_state == DM_WORK_DISABLE && motor->disable_sent)
@@ -159,8 +178,11 @@ void DMMotorDriverEnable(DMMotorInstance *motor)
 {
     if (motor == NULL)
         return;
+    if (motor->enable_fault || motor->work_state == DM_WORK_DISABLE || motor->driver_enable_pending)
+        return;
     motor->disable_confirmed = 0;
-    motor->driver_enable_pending = 1;
+    motor->enable_attempts = 0;
+    motor->driver_enable_pending = !motor->driver_enabled || !DMMotorIsOnline(motor, DM_FEEDBACK_TIMEOUT_MS, 1u);
     motor->stop_flag = MOTOR_STOP;
     motor->work_state = DM_WORK_ZERO_TORQUE;
 }
@@ -202,6 +224,7 @@ void DMMotorSetZeroTorque(DMMotorInstance *motor)
 {
     if (motor == NULL)
         return;
+    motor->driver_enable_pending = 0;
     motor->stop_flag = MOTOR_STOP;
     motor->work_state = DM_WORK_ZERO_TORQUE;
 }
@@ -210,8 +233,9 @@ void DMMotorEnable(DMMotorInstance *motor)
 {
     if (motor == NULL)
         return;
-    motor->disable_confirmed = 0;
-    motor->driver_enable_pending = !motor->driver_enabled;
+    if (motor->enable_fault || motor->work_state == DM_WORK_DISABLE || motor->work_state == DM_WORK_ACTIVE)
+        return;
+    DMMotorDriverEnable(motor);
     motor->stop_flag = MOTOR_ENALBED;
     motor->work_state = DM_WORK_ACTIVE;
 }
@@ -221,8 +245,8 @@ void DMMotorStop(DMMotorInstance *motor)
     if (motor == NULL)
         return;
     motor->stop_flag = MOTOR_STOP;
-    if (motor->work_state == DM_WORK_ACTIVE)
-        motor->work_state = DM_WORK_ZERO_TORQUE;
+    if (motor->work_state == DM_WORK_ACTIVE || motor->driver_enable_pending)
+        DMMotorSetZeroTorque(motor);
 }
 
 void DMMotorOuterLoop(DMMotorInstance *motor, Closeloop_Type_e type)
@@ -317,9 +341,9 @@ void DMMotorControl(void)
                 continue;
             }
             uint32_t now = HAL_GetTick();
-            if (motor->disable_attempts && now - motor->disable_attempt_ms < DM_DISABLE_RETRY_MS)
+            if (motor->disable_attempts && now - motor->disable_attempt_ms < DM_COMMAND_RETRY_MS)
                 continue;
-            if (motor->disable_attempts >= DM_DISABLE_FAULT_ATTEMPTS)
+            if (motor->disable_attempts >= DM_COMMAND_ATTEMPTS)
                 motor->disable_fault = 1;
             else
                 ++motor->disable_attempts;
@@ -329,12 +353,25 @@ void DMMotorControl(void)
             continue;
         }
 
-        if (motor->driver_enable_pending && !motor->driver_enabled)
+        uint32_t now = HAL_GetTick();
+        if (motor->driver_enable_pending && !motor->enable_fault)
         {
-            DMMotorSendSpecialCmd(DM_CMD_MOTOR_MODE, motor);
-            continue;
+            if (motor->enable_attempts && now - motor->enable_attempt_ms < DM_COMMAND_RETRY_MS)
+                continue;
+            if (motor->enable_attempts < DM_COMMAND_ATTEMPTS)
+            {
+                ++motor->enable_attempts;
+                motor->enable_attempt_ms = now;
+                DMMotorSendSpecialCmd(DM_CMD_MOTOR_MODE, motor);
+                continue;
+            }
+            motor->enable_fault = 1;
         }
-
+        if (motor->work_state == DM_WORK_ACTIVE &&
+            (!motor->driver_enabled || !DMMotorIsOnline(motor, DM_FEEDBACK_TIMEOUT_MS, 1u)))
+            motor->enable_fault = 1;
+        if (motor->enable_fault)
+            DMMotorSetZeroTorque(motor);
         if (motor->work_state == DM_WORK_ZERO_TORQUE || motor->stop_flag == MOTOR_STOP ||
             !motor->driver_enabled || !DMMotorIsOnline(motor, DM_FEEDBACK_TIMEOUT_MS, 3u))
         {

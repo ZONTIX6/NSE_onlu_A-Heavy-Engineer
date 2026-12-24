@@ -28,6 +28,7 @@ typedef struct
     uint8_t recv_buff_size;                // 模块接收一包数据的大小
     UART_HandleTypeDef *usart_handle;      // 实例对应的usart_handle
     usart_module_callback module_callback; // 解析收到的数据的回调函数
+    usart_module_callback error_callback; // 可选，接收失败时立即撤销控制输入
 } USARTInstance;
 
 /* usart 初始化配置结构体 */

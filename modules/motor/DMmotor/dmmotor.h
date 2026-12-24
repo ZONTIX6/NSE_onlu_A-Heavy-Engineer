@@ -82,7 +82,10 @@ typedef struct
     uint8_t disable_attempts;
     uint8_t disable_fault;
     uint32_t disable_attempt_ms;
-    uint8_t driver_enable_pending;
+    volatile uint8_t driver_enable_pending;
+    volatile uint8_t enable_fault;
+    uint8_t enable_attempts;
+    uint32_t enable_attempt_ms;
     uint8_t clear_error_pending;
 
     CANInstance *motor_can_instace;

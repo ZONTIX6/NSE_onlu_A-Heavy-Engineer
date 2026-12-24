@@ -71,10 +71,9 @@ void GripperTask(void)
         break;
 
     case GRIPPER_ZERO_TORQUE:
-        if (!gripper_dm->driver_enabled)
-            DMMotorDriverEnable(gripper_dm);
-        else
-            DMMotorSetZeroTorque(gripper_dm);
+        DMMotorSetZeroTorque(gripper_dm);
+        if (gripper_cmd_recv.reset_enable_fault)
+            gripper_dm->enable_fault = 0;
         break;
 
     case GRIPPER_OPEN:
@@ -115,15 +114,19 @@ void GripperTask(void)
         break;
     }
 
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
     gripper_feedback_data.online = DMMotorIsOnline(gripper_dm, 50u, 3u);
     gripper_feedback_data.driver_enabled = gripper_dm->driver_enabled;
     gripper_feedback_data.disable_confirmed = gripper_dm->disable_confirmed &&
                                                 gripper_dm->work_state == DM_WORK_TX_OFF;
+    gripper_feedback_data.enable_fault = gripper_dm->enable_fault;
     gripper_feedback_data.disable_fault = gripper_dm->disable_fault;
     gripper_feedback_data.error_state = gripper_dm->measure.state;
     gripper_feedback_data.position_rad = gripper_dm->measure.position;
     gripper_feedback_data.velocity_rad_s = gripper_dm->measure.velocity;
     gripper_feedback_data.torque_nm = gripper_dm->measure.torque;
+    __set_PRIMASK(mask);
 
     PubPushMessage(gripper_pub, (void *)&gripper_feedback_data);
 }

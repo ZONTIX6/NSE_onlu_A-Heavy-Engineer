@@ -245,6 +245,9 @@ static void MyUIRefresh(referee_info_t *referee_recv_info, Referee_Interactive_i
         case STAGE_UNMOUNT_PREP:
             stage_str = "unmount";
             break;
+        case STAGE_REACQUIRE:
+            stage_str = "pickup ";
+            break;
         }
         UICharDraw(&UI_State_dyn[4], "sd4", UI_Graph_Change, 8, UI_Color_Pink, 15, 2, 270, 550, (char *)stage_str);
         UICharRefresh(&referee_recv_info->referee_id, UI_State_dyn[4]);

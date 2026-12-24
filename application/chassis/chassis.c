@@ -131,7 +131,7 @@ void ChassisInit(void)
 #ifdef CHASSIS_BOARD
     CANComm_Init_Config_s comm_conf = {
         .can_config = {
-            .can_handle = &hcan2,
+            .can_handle = BOARD_LINK_CHASSIS_CAN,
             .tx_id = BOARD_CAN_COMM_CHASSIS_TX_ID,
             .rx_id = BOARD_CAN_COMM_GIMBAL_TX_ID,
         },
@@ -228,16 +228,15 @@ void ChassisTask(void)
     SubGetMessage(chassis_sub, &chassis_cmd_recv);
 #endif
 #ifdef CHASSIS_BOARD
-    if (CANCommIsOnline(chassis_can_comm))
+    const CAN_Bus_Status_s *link = CANGetBusStatus(BOARD_LINK_CHASSIS_CAN);
+    if (link->bus_off || link->error_passive ||
+        !CANCommRead(chassis_can_comm, &chassis_cmd_recv, BOARD_LINK_MAX_AGE_MS))
     {
-        chassis_cmd_recv = *(Chassis_Ctrl_Cmd_s *)CANCommGet(chassis_can_comm);
-    }
-    else
-    {
+        memset(&chassis_cmd_recv, 0, sizeof(chassis_cmd_recv));
         chassis_cmd_recv.chassis_mode = CHASSIS_ZERO_FORCE;
-        chassis_cmd_recv.vx = 0.0f;
-        chassis_cmd_recv.vy = 0.0f;
-        chassis_cmd_recv.wz = 0.0f;
+        chassis_fault_latched = 1;
+        if (link->bus_off)
+            CANBusRecover(BOARD_LINK_CHASSIS_CAN);
     }
 #endif
     UpdateChassisHealthAndReferee();

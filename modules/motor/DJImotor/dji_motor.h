@@ -67,6 +67,7 @@ typedef struct
 
     DaemonInstance *daemon;
     uint32_t feed_cnt;
+    volatile uint8_t position_lost; // 断流后不能沿用旧多圈目标
     volatile uint32_t session_rx_cnt; // 当前连续有效帧数
     volatile uint32_t last_activity_ms; // 会话开始或最近一次收到该 ID (含无效帧)
     volatile uint32_t last_rx_ms;     // 当前会话最近有效帧时间戳(ms)
