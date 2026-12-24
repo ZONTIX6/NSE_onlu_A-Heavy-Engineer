@@ -9,6 +9,16 @@
 
 extern uint8_t UI_Seq;
 
+typedef struct
+{
+    uint8_t data[255];
+    uint16_t used;
+} RefereeStream;
+
+typedef void (*RefereeFrameHandler)(uint8_t *frame, uint16_t payload_len);
+void RefereeStreamFeed(RefereeStream *stream, const uint8_t *data, uint16_t size, RefereeFrameHandler handler);
+uint8_t RefereeReadRobotState(ext_game_robot_state_t *state);
+
 #pragma pack(1)
 typedef struct
 {

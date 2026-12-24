@@ -179,7 +179,7 @@ static void UpdateChassisHealthAndReferee(void)
 
     for (uint8_t i = 0; i < 4; ++i)
     {
-        if (DJIMotorIsOnline(wheel_motors[i], MOTOR_ONLINE_MAX_AGE_MS, 1u))
+        if (DJIMotorIsOnline(wheel_motors[i], MOTOR_ONLINE_MAX_AGE_MS, MOTOR_ONLINE_MIN_FRAMES))
             mask |= (uint8_t)(1u << i);
         if (fabsf(wheel_motors[i]->measure.speed_aps) > CHASSIS_STATIONARY_APS)
             stationary = 0;
@@ -192,14 +192,15 @@ static void UpdateChassisHealthAndReferee(void)
 
     float power_limit = CHASSIS_POWER_LIMIT_DEFAULT;
 #if HEAVY_ENABLE_REFEREE
-    if (referee_data != NULL && referee_data->GameRobotState.robot_id != 0u)
+    ext_game_robot_state_t state;
+    if (referee_data && RefereeReadRobotState(&state))
     {
         chassis_feedback_data.referee_online = 1;
-        chassis_feedback_data.power_mgmt_gimbal_out = referee_data->GameRobotState.power_management_gimbal_output;
-        chassis_feedback_data.power_mgmt_chassis_out = referee_data->GameRobotState.power_management_chassis_output;
-        chassis_feedback_data.power_mgmt_shooter_out = referee_data->GameRobotState.power_management_shooter_output;
-        if (referee_data->GameRobotState.chassis_power_limit > 0u)
-            power_limit = (float)referee_data->GameRobotState.chassis_power_limit;
+        chassis_feedback_data.power_mgmt_gimbal_out = state.power_management_gimbal_output;
+        chassis_feedback_data.power_mgmt_chassis_out = state.power_management_chassis_output;
+        chassis_feedback_data.power_mgmt_shooter_out = state.power_management_shooter_output;
+        if (state.chassis_power_limit > 0u)
+            power_limit = fminf(power_limit, (float)state.chassis_power_limit);
     }
     else
     {
@@ -254,15 +255,19 @@ void ChassisTask(void)
         chassis_fault_latched = 1;
     }
 
-    /* 恢复解锁条件: 四轮全部新鲜在线 + CAN2 健康 + CMD 显式清故障或回到 ZERO_FORCE */
+    /* 恢复解锁条件: 四轮全部新鲜在线 + CAN2 健康 + CMD 显式清故障且处于 ZERO_FORCE */
     if (chassis_fault_latched &&
         chassis_feedback_data.all_wheels_online &&
         !chassis_feedback_data.can2_bus_off &&
-        (chassis_cmd_recv.clear_fault_req || chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE))
+        chassis_cmd_recv.clear_fault_req && chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE)
     {
         chassis_fault_latched = 0;
     }
 
+#if HEAVY_ENABLE_REFEREE
+    if (!chassis_feedback_data.referee_online || !chassis_feedback_data.power_mgmt_chassis_out)
+        chassis_fault_latched = 1;
+#endif
     chassis_feedback_data.fault_latched = chassis_fault_latched;
 
     if (chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE || chassis_fault_latched)

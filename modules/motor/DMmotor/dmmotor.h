@@ -33,7 +33,7 @@ typedef enum
 typedef enum
 {
     DM_WORK_TX_OFF = 0,  // 停止周期发包(装好运行期释放 CAN2 约 1000 帧/秒带宽)
-    DM_WORK_DISABLE,     // 发送一次 0xFD 禁能指令后自动转入 DM_WORK_TX_OFF
+    DM_WORK_DISABLE,     // 重试 0xFD，收到禁能反馈才停发
     DM_WORK_ZERO_TORQUE, // 保持通信但发送零力矩/零刚度 MIT 帧
     DM_WORK_ACTIVE,      // 按 MIT 目标参数周期发送
 } DMMotor_Work_State_e;
@@ -76,14 +76,19 @@ typedef struct
     float pid_ref;
     Motor_Working_Type_e stop_flag;
     DMMotor_Work_State_e work_state;
-    uint8_t driver_enabled;
+    volatile uint8_t driver_enabled; // 仅由反馈确认
+    volatile uint8_t disable_confirmed;
+    volatile uint8_t disable_sent;
+    uint8_t disable_attempts;
+    uint8_t disable_fault;
+    uint32_t disable_attempt_ms;
     uint8_t driver_enable_pending;
     uint8_t clear_error_pending;
 
     CANInstance *motor_can_instace;
     DaemonInstance *daemon;
-    uint32_t session_rx_cnt;
-    uint32_t last_rx_ms;
+    volatile uint32_t session_rx_cnt;
+    volatile uint32_t last_rx_ms;
 } DMMotorInstance;
 
 /**
@@ -109,7 +114,7 @@ void DMMotorOuterLoop(DMMotorInstance *motor, Closeloop_Type_e closeloop_type);
 void DMMotorDriverEnable(DMMotorInstance *motor);
 
 /**
- * @brief 请求驱动器禁能(0xFD)并随后停止周期发包
+ * @brief 请求驱动器禁能(0xFD)，等待发送后的状态 0 反馈
  */
 void DMMotorDriverDisable(DMMotorInstance *motor);
 

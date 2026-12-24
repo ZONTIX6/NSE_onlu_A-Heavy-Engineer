@@ -67,10 +67,7 @@ void GripperTask(void)
     switch (gripper_cmd_recv.gripper_mode)
     {
     case GRIPPER_TX_OFF:
-        if (gripper_dm->driver_enabled)
-            DMMotorDriverDisable(gripper_dm);
-        else
-            DMMotorStopTx(gripper_dm);
+        DMMotorDriverDisable(gripper_dm);
         break;
 
     case GRIPPER_ZERO_TORQUE:
@@ -120,6 +117,9 @@ void GripperTask(void)
 
     gripper_feedback_data.online = DMMotorIsOnline(gripper_dm, 50u, 3u);
     gripper_feedback_data.driver_enabled = gripper_dm->driver_enabled;
+    gripper_feedback_data.disable_confirmed = gripper_dm->disable_confirmed &&
+                                                gripper_dm->work_state == DM_WORK_TX_OFF;
+    gripper_feedback_data.disable_fault = gripper_dm->disable_fault;
     gripper_feedback_data.error_state = gripper_dm->measure.state;
     gripper_feedback_data.position_rad = gripper_dm->measure.position;
     gripper_feedback_data.velocity_rad_s = gripper_dm->measure.velocity;

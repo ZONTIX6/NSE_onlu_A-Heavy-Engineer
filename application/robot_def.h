@@ -44,9 +44,11 @@
 #define HEAVY_ENABLE_SHOOT 1        // CAN1 可拆发射 (M3508 ID 5/6/7, RX 0x205~0x207)
 #define HEAVY_ENABLE_CAM_SERVO 1    // TIM4_CH1 (PD12) 20KG 图传/云台 PWM 舵机
 #define HEAVY_ENABLE_POWER_LIMIT 1  // CAN2 四轮 50W 统一功率限制
-#define HEAVY_ENABLE_REFEREE 0       // 暂时关闭: 接入 USART6 裁判/图传串口并校验协议后改为 1
+#define HEAVY_ENABLE_REFEREE 0       // 暂时关闭: 接入 USART6 裁判串口并校验协议后改为 1
 #define HEAVY_ENABLE_VISION 0        // 暂时关闭: 接入 UART8 视觉自瞄后改为 1
 #define HEAVY_ENABLE_MOUSE_KEY 0     // 暂时关闭: 接入图传键鼠并确认按键映射后改为 1
+#define HEAVY_MOUSE_KEY_VIDEO 0      // 0=遥控器 DBUS 键鼠，1=独立图传 0x0304；都要求 DBUS 安全开关
+#define HEAVY_VIDEO_UART (&huart2)   // 仅在上面两个键鼠开关都开启时注册，需核实板端接线
 #define HEAVY_ENABLE_GANTRY_SYNC 0   // 暂时关闭: 标定双侧方向与回零基准后再开启双驱同步闭环
 #define HEAVY_ENABLE_AUTO_HANDOVER 0 // 暂时关闭: 硬件落座/锁扣/支路采样就绪后再开启自动交接
 
@@ -101,6 +103,7 @@
 
 /* 夹爪 DM4310 MIT 参数 (实车标定后修改) */
 #define GRIPPER_OPEN_POS_RAD 0.0f
+#define GRIPPER_OPEN_TOLERANCE_RAD 0.05f // 需台架标定
 #define GRIPPER_CLOSE_POS_RAD 1.2f
 #define GRIPPER_DEFAULT_KP 15.0f
 #define GRIPPER_DEFAULT_KD 0.8f
@@ -213,6 +216,7 @@ typedef struct
     uint8_t pilot_valid;                // 先导识别电阻有效
     uint8_t load_transferred;           // 锁扣已承重且卸载完成
     uint8_t g_branch_ok;                // G 支路实际电气正常
+    uint8_t f_power_off_confirmed;     // F 支路已断电，独立于电压正常信号
     uint8_t f_branch_ok;                // F 支路实际电气正常
     uint8_t speed_module_online;        // 官方 42mm 测速模块在线
     uint8_t gantry_power_off_confirmed; // 龙门架专用支路已断电且电压下降确认
@@ -231,7 +235,7 @@ typedef struct
     float vy; // 横移速度命令
     float wz; // 旋转速度命令
     chassis_mode_e chassis_mode;
-    uint8_t clear_fault_req; // 重新解锁清除四轮联停锁存
+    uint8_t clear_fault_req; // 左拨杆下且遥控在线才清除四轮联停锁存
 } Chassis_Ctrl_Cmd_s;
 
 typedef struct
@@ -300,6 +304,8 @@ typedef struct
 {
     uint8_t online;
     uint8_t driver_enabled;
+    uint8_t disable_confirmed;
+    uint8_t disable_fault;
     uint8_t error_state;
     float position_rad;
     float velocity_rad_s;

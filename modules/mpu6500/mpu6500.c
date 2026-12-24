@@ -178,7 +178,7 @@ static void mpu_offset_call(void)
     int16_t mpu6500_raw_temp;
     float gyroMax[3], gyroMin[3];
     float gNormTemp, gNormMax, gNormMin;
-	float gyroDiff[3], gNormDiff;
+	float gyroDiff[3] = {0}, gNormDiff = 0.0f;
 
     startTime = DWT_GetTimeline_s();
 	do

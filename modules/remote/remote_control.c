@@ -5,7 +5,15 @@
 #include "stdlib.h"
 #include "daemon.h"
 
-#define RC_MOUSE_SMOOTH_COEF 0.9 // 鼠标平滑滤波器的阶数
+#include "robot_def.h"
+#if HEAVY_ENABLE_MOUSE_KEY && HEAVY_MOUSE_KEY_VIDEO
+#include "rm_referee.h"
+static USARTInstance *video_uart;
+static RefereeStream video_stream;
+static RC_ctrl_t video_input[2];
+static volatile uint32_t video_ms;
+static volatile uint8_t video_seen;
+#endif
 #define REMOTE_CONTROL_FRAME_SIZE 18u // 遥控器接收的buffer大小
 // 遥控器数据
 static RC_ctrl_t rc_ctrl[2];     //[0]:当前数据TEMP,[1]:上一次的数据LAST.用于按键持续按下和切换的判断
@@ -14,101 +22,108 @@ static uint8_t rc_init_flag = 0; // 遥控器初始化标志位
 // 遥控器拥有的串口实例,因为遥控器是单例,所以这里只有一个,就不封装了
 static USARTInstance *rc_usart_instance;
 static DaemonInstance *rc_daemon_instance;
-/**
- * @brief 矫正遥控器摇杆的值,超过660或者小于-660的值都认为是无效值,置0
- *
- */
-static void RectifyRCjoystick()
+static int16_t ReadSignedLE(const uint8_t *p)
 {
-    for (uint8_t i = 0; i < 5; ++i)
-    {
-        if (abs(*(&rc_ctrl[TEMP].rc.rocker_l_ + i)) > 660)
-            *(&rc_ctrl[TEMP].rc.rocker_l_ + i) = 0;
-    }
+    return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-/**
- * @brief          remote control protocol resolution
- * @param[in]      sbus_buf: raw data point
- * @param[out]     rc_ctrl: remote control data struct point
- * @retval         none
- */
-
-static void sbus_to_rc(const uint8_t *sbus_buf)
+static void DecodeMouseKeys(RC_ctrl_t input[2], const uint8_t *p)
 {
+    RC_ctrl_t *curr = &input[TEMP];
+    curr->mouse.x = ReadSignedLE(p);
+    curr->mouse.y = ReadSignedLE(p + 2);
+    curr->mouse.z = ReadSignedLE(p + 4);
+    curr->mouse.press_l = p[6];
+    curr->mouse.press_r = p[7];
 
+    uint16_t keys = p[8] | ((uint16_t)p[9] << 8);
+    uint16_t masks[3] = { keys, (keys & (1u << Key_Ctrl)) ? keys : 0,
+                          (keys & (1u << Key_Shift)) ? keys : 0 };
+    _Static_assert(sizeof(Key_t) == sizeof(uint16_t), "DBUS key layout");
+    for (unsigned mode = 0; mode < 3; ++mode)
+    {
+        uint16_t last;
+        memcpy(&last, &input[LAST].key[mode], sizeof(last));
+        memcpy(&curr->key[mode], &masks[mode], sizeof(keys));
+        if (mode == KEY_PRESS && (masks[1] || masks[2]))
+            continue;
+        uint16_t rising = masks[mode] & ~last;
+        for (unsigned bit = 0; bit < 16; ++bit)
+            if ((rising & (1u << bit)) && ++curr->key_count[mode][bit] >= 240u)
+                curr->key_count[mode][bit] = 0;
+    }
+    input[LAST] = *curr;
+}
+
+#if HEAVY_ENABLE_MOUSE_KEY && HEAVY_MOUSE_KEY_VIDEO
+static void VideoFrame(uint8_t *frame, uint16_t payload_len)
+{
+    const uint8_t *p = frame + DATA_Offset;
+    if (frame[5] != 0x04 || frame[6] != 0x03 || payload_len != 12u || p[6] > 1 || p[7] > 1)
+        return;
+    DecodeMouseKeys(video_input, p);
+    video_ms = HAL_GetTick();
+    video_seen = 1;
+}
+
+static void VideoRxCallback(void)
+{
+    RefereeStreamFeed(&video_stream, video_uart->recv_buff, video_uart->received_size, VideoFrame);
+}
+#endif
+
+static uint8_t sbus_to_rc(const uint8_t *sbus_buf)
+{
+    uint8_t left = sbus_buf[5] >> 6;
+    uint8_t right = (sbus_buf[5] >> 4) & 3u;
+    if (!left || !right || sbus_buf[12] > 1 || sbus_buf[13] > 1)
+        return 0;
     // 摇杆,直接解算时减去偏置
     rc_ctrl[TEMP].rc.rocker_r_ = ((sbus_buf[0] | (sbus_buf[1] << 8)) & 0x07ff) - RC_CH_VALUE_OFFSET;                              //!< Channel 0
     rc_ctrl[TEMP].rc.rocker_r1 = (((sbus_buf[1] >> 3) | (sbus_buf[2] << 5)) & 0x07ff) - RC_CH_VALUE_OFFSET;                       //!< Channel 1
     rc_ctrl[TEMP].rc.rocker_l_ = (((sbus_buf[2] >> 6) | (sbus_buf[3] << 2) | (sbus_buf[4] << 10)) & 0x07ff) - RC_CH_VALUE_OFFSET; //!< Channel 2
     rc_ctrl[TEMP].rc.rocker_l1 = (((sbus_buf[4] >> 1) | (sbus_buf[5] << 7)) & 0x07ff) - RC_CH_VALUE_OFFSET;                       //!< Channel 3
     rc_ctrl[TEMP].rc.dial = ((sbus_buf[16] | (sbus_buf[17] << 8)) & 0x07FF) - RC_CH_VALUE_OFFSET;                                 // 左侧拨轮
-    RectifyRCjoystick();
-    // 开关,0左1右
-    rc_ctrl[TEMP].rc.switch_right = ((sbus_buf[5] >> 4) & 0x0003);     //!< Switch right
-    rc_ctrl[TEMP].rc.switch_left = ((sbus_buf[5] >> 4) & 0x000C) >> 2; //!< Switch left
-
-    // 鼠标解析
-    rc_ctrl[TEMP].mouse.x = (float)(sbus_buf[6] | (sbus_buf[7] << 8))*RC_MOUSE_SMOOTH_COEF + (1-RC_MOUSE_SMOOTH_COEF)*(float)(rc_ctrl[LAST].mouse.x);   //!< Mouse X axis
-    rc_ctrl[TEMP].mouse.y = (float)(sbus_buf[8] | (sbus_buf[9] << 8))*RC_MOUSE_SMOOTH_COEF + (1-RC_MOUSE_SMOOTH_COEF)*(float)(rc_ctrl[TEMP].mouse.y);   //!< Mouse Y axis
-    rc_ctrl[TEMP].mouse.press_l = sbus_buf[12];                 //!< Mouse Left Is Press ?
-    rc_ctrl[TEMP].mouse.press_r = sbus_buf[13];                 //!< Mouse Right Is Press ?
-
-    //  位域的按键值解算,直接memcpy即可,注意小端低字节在前,即lsb在第一位,msb在最后. 尚未测试
-    *(uint16_t *)&rc_ctrl[TEMP].key[KEY_PRESS] = (uint16_t)(sbus_buf[14] | (sbus_buf[15] << 8));
-
-    if (rc_ctrl[TEMP].key[KEY_PRESS].ctrl)
-        rc_ctrl[TEMP].key[KEY_PRESS_WITH_CTRL] = rc_ctrl[TEMP].key[KEY_PRESS];
-    else
-        memset(&rc_ctrl[TEMP].key[KEY_PRESS_WITH_CTRL], 0, sizeof(Key_t));
-    if (rc_ctrl[TEMP].key[KEY_PRESS].shift)
-        rc_ctrl[TEMP].key[KEY_PRESS_WITH_SHIFT] = rc_ctrl[TEMP].key[KEY_PRESS];
-    else
-        memset(&rc_ctrl[TEMP].key[KEY_PRESS_WITH_SHIFT], 0, sizeof(Key_t));
-
-    for (uint32_t i = 0, j = 0x1; i < 16; j <<= 1, i++)
+    if (abs(rc_ctrl[TEMP].rc.rocker_l_) > 660 || abs(rc_ctrl[TEMP].rc.rocker_l1) > 660 ||
+        abs(rc_ctrl[TEMP].rc.rocker_r_) > 660 || abs(rc_ctrl[TEMP].rc.rocker_r1) > 660)
     {
-        if (((*(uint16_t *)&rc_ctrl[TEMP].key[KEY_PRESS] & j) == j) && ((*(uint16_t *)&rc_ctrl[1].key[KEY_PRESS] & j) == 0) && ((*(uint16_t *)&rc_ctrl[TEMP].key[KEY_PRESS_WITH_CTRL] & j) != j) && ((*(uint16_t *)&rc_ctrl[TEMP].key[KEY_PRESS_WITH_SHIFT] & j) != j))
-        {
-            rc_ctrl[TEMP].key_count[KEY_PRESS][i]++;
-
-            if (rc_ctrl[TEMP].key_count[KEY_PRESS][i] >= 240)
-            {
-                rc_ctrl[TEMP].key_count[KEY_PRESS][i] = 0;
-            }
-
-        }
-        if (((*(uint16_t *)&rc_ctrl[TEMP].key[KEY_PRESS_WITH_CTRL] & j) == j) && ((*(uint16_t *)&rc_ctrl[1].key[KEY_PRESS_WITH_CTRL] & j) == 0))
-        {
-            rc_ctrl[TEMP].key_count[KEY_PRESS_WITH_CTRL][i]++;
-
-            if (rc_ctrl[TEMP].key_count[KEY_PRESS_WITH_CTRL][i] >= 240)
-            {
-                rc_ctrl[TEMP].key_count[KEY_PRESS_WITH_CTRL][i] = 0;
-            }
-        }
-        if (((*(uint16_t *)&rc_ctrl[TEMP].key[KEY_PRESS_WITH_SHIFT] & j) == j) && ((*(uint16_t *)&rc_ctrl[1].key[KEY_PRESS_WITH_SHIFT] & j) == 0))
-        {
-            rc_ctrl[TEMP].key_count[KEY_PRESS_WITH_SHIFT][i]++;
-
-            if (rc_ctrl[TEMP].key_count[KEY_PRESS_WITH_SHIFT][i] >= 240)
-            {
-                rc_ctrl[TEMP].key_count[KEY_PRESS_WITH_SHIFT][i] = 0;
-            }
-        }
+        rc_ctrl[TEMP].rc = rc_ctrl[LAST].rc;
+        return 0;
     }
-
-    memcpy(&rc_ctrl[1], &rc_ctrl[TEMP], sizeof(RC_ctrl_t)); // 保存上一次的数据,用于按键持续按下和切换的判断
+    if (abs(rc_ctrl[TEMP].rc.dial) > 660)
+        rc_ctrl[TEMP].rc.dial = 0;
+    rc_ctrl[TEMP].rc.switch_left = left;
+    rc_ctrl[TEMP].rc.switch_right = right;
+    DecodeMouseKeys(rc_ctrl, sbus_buf + 6);
+    return 1;
 }
 
-/**
- * @brief 对sbus_to_rc的简单封装,用于注册到bsp_usart的回调函数中
- *
- */
-static void RemoteControlRxCallback()
+static void RemoteControlRxCallback(void)
 {
-    DaemonReload(rc_daemon_instance);         // 先喂狗
-    sbus_to_rc(rc_usart_instance->recv_buff); // 进行协议解析
+    if (rc_usart_instance->received_size == REMOTE_CONTROL_FRAME_SIZE &&
+        sbus_to_rc(rc_usart_instance->recv_buff))
+        DaemonReload(rc_daemon_instance);
+}
+
+uint8_t RemoteControlRead(RC_ctrl_t *out)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    *out = rc_ctrl[TEMP];
+    uint8_t valid = RemoteControlIsOnline();
+#if HEAVY_ENABLE_MOUSE_KEY && HEAVY_MOUSE_KEY_VIDEO
+    if (switch_is_up(out->rc.switch_left) && switch_is_down(out->rc.switch_right))
+    {
+        valid = valid && video_seen && HAL_GetTick() - video_ms < 100u;
+        out->mouse = video_input[TEMP].mouse;
+        memcpy(out->key, video_input[TEMP].key, sizeof(out->key));
+        memcpy(out->key_count, video_input[TEMP].key_count, sizeof(out->key_count));
+    }
+    video_input[TEMP].mouse.x = video_input[TEMP].mouse.y = video_input[TEMP].mouse.z = 0;
+#endif
+    rc_ctrl[TEMP].mouse.x = rc_ctrl[TEMP].mouse.y = rc_ctrl[TEMP].mouse.z = 0;
+    __set_PRIMASK(mask);
+    return valid;
 }
 
 /**
@@ -138,11 +153,19 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle)
     };
     rc_daemon_instance = DaemonRegister(&daemon_conf);
 
+#if HEAVY_ENABLE_MOUSE_KEY && HEAVY_MOUSE_KEY_VIDEO
+    USART_Init_Config_s video = {
+        .usart_handle = HEAVY_VIDEO_UART,
+        .recv_buff_size = 255,
+        .module_callback = VideoRxCallback,
+    };
+    video_uart = USARTRegister(&video);
+#endif
     rc_init_flag = 1;
     return (RC_ctrl_t *)&rc_ctrl;
 }
 
-uint8_t RemoteControlIsOnline()
+uint8_t RemoteControlIsOnline(void)
 {
     if (rc_init_flag)
         return DaemonIsOnline(rc_daemon_instance);

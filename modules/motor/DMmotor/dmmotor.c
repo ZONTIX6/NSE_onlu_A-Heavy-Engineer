@@ -8,6 +8,9 @@
 #include <stdlib.h>
 
 #define DM_TX_TIMEOUT_US 200u
+#define DM_DISABLE_RETRY_MS 20u
+#define DM_DISABLE_FAULT_ATTEMPTS 5u
+#define DM_FEEDBACK_TIMEOUT_MS 50u
 
 static uint8_t idx = 0;
 static DMMotorInstance *dm_motor_instance[DM_MOTOR_CNT] = {NULL};
@@ -41,12 +44,23 @@ static void DMMotorDecode(CANInstance *motor_can)
     DMMotorInstance *motor = (DMMotorInstance *)motor_can->id;
     DM_Motor_Measure_s *measure = &motor->measure;
 
+    if ((rxbuff[0] & 0x0fu) != (motor_can->tx_id & 0x0fu))
+        return;
+    if (motor_can->last_rx_ms - motor->last_rx_ms > DM_FEEDBACK_TIMEOUT_MS)
+        motor->session_rx_cnt = 0;
     DaemonReload(motor->daemon);
     motor->last_rx_ms = motor_can->last_rx_ms;
-    motor->session_rx_cnt++;
+    if (motor->session_rx_cnt < UINT32_MAX)
+        motor->session_rx_cnt++;
 
     measure->id = rxbuff[0] & 0x0Fu;
     measure->state = (rxbuff[0] >> 4) & 0x0Fu;
+
+    motor->driver_enabled = (measure->state == 1u);
+    if (measure->state != 0u)
+        motor->disable_confirmed = 0;
+    else if (motor->work_state == DM_WORK_DISABLE && motor->disable_sent)
+        motor->disable_confirmed = 1;
 
     measure->last_position = measure->position;
     uint16_t p_int = (uint16_t)(((uint16_t)rxbuff[1] << 8) | rxbuff[2]);
@@ -145,6 +159,7 @@ void DMMotorDriverEnable(DMMotorInstance *motor)
 {
     if (motor == NULL)
         return;
+    motor->disable_confirmed = 0;
     motor->driver_enable_pending = 1;
     motor->stop_flag = MOTOR_STOP;
     motor->work_state = DM_WORK_ZERO_TORQUE;
@@ -154,6 +169,11 @@ void DMMotorDriverDisable(DMMotorInstance *motor)
 {
     if (motor == NULL)
         return;
+    if (motor->work_state == DM_WORK_DISABLE || motor->disable_confirmed)
+        return;
+    motor->disable_attempts = 0;
+    motor->disable_sent = 0;
+    motor->disable_fault = 0;
     motor->driver_enable_pending = 0;
     motor->stop_flag = MOTOR_STOP;
     motor->mit_cmd.kp = 0.0f;
@@ -190,8 +210,8 @@ void DMMotorEnable(DMMotorInstance *motor)
 {
     if (motor == NULL)
         return;
-    if (!motor->driver_enabled)
-        motor->driver_enable_pending = 1;
+    motor->disable_confirmed = 0;
+    motor->driver_enable_pending = !motor->driver_enabled;
     motor->stop_flag = MOTOR_ENALBED;
     motor->work_state = DM_WORK_ACTIVE;
 }
@@ -216,21 +236,28 @@ void DMMotorResetSession(DMMotorInstance *motor)
 {
     if (motor == NULL)
         return;
+    uint32_t mask = __get_PRIMASK();
     __disable_irq();
+    DMMotorStopTx(motor);
+    motor->driver_enabled = 0;
+    motor->disable_confirmed = 0;
+    motor->disable_sent = 0;
+    motor->disable_fault = 0;
     motor->session_rx_cnt = 0;
     motor->last_rx_ms = 0;
-    __enable_irq();
+    __set_PRIMASK(mask);
 }
 
 uint8_t DMMotorIsOnline(DMMotorInstance *motor, uint32_t max_age_ms, uint32_t min_valid_cnt)
 {
     if (motor == NULL)
         return 0;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
     uint32_t rx_cnt = motor->session_rx_cnt;
-    uint32_t last_ms = motor->last_rx_ms;
-    if (rx_cnt < min_valid_cnt || rx_cnt == 0u)
-        return 0;
-    return ((HAL_GetTick() - last_ms) <= max_age_ms) ? 1u : 0u;
+    uint32_t age = HAL_GetTick() - motor->last_rx_ms;
+    __set_PRIMASK(mask);
+    return rx_cnt && rx_cnt >= min_valid_cnt && age <= max_age_ms;
 }
 
 static void PackAndSendMIT(DMMotorInstance *motor, float pos, float vel, float kp, float kd, float torque)
@@ -283,22 +310,33 @@ void DMMotorControl(void)
 
         if (motor->work_state == DM_WORK_DISABLE)
         {
-            /* 发送驱动器禁能指令后彻底停止周期交互 */
-            DMMotorSendSpecialCmd(DM_CMD_RESET_MODE, motor);
-            motor->driver_enabled = 0;
-            motor->work_state = DM_WORK_TX_OFF;
+            if (motor->disable_confirmed)
+            {
+                motor->disable_fault = 0;
+                motor->work_state = DM_WORK_TX_OFF;
+                continue;
+            }
+            uint32_t now = HAL_GetTick();
+            if (motor->disable_attempts && now - motor->disable_attempt_ms < DM_DISABLE_RETRY_MS)
+                continue;
+            if (motor->disable_attempts >= DM_DISABLE_FAULT_ATTEMPTS)
+                motor->disable_fault = 1;
+            else
+                ++motor->disable_attempts;
+            motor->disable_attempt_ms = now;
+            if (DMMotorSendSpecialCmd(DM_CMD_RESET_MODE, motor))
+                motor->disable_sent = 1; // 入队后等待新的、ID 匹配的禁能反馈
             continue;
         }
 
-        if (motor->driver_enable_pending)
+        if (motor->driver_enable_pending && !motor->driver_enabled)
         {
-            motor->driver_enable_pending = 0;
-            if (DMMotorSendSpecialCmd(DM_CMD_MOTOR_MODE, motor))
-                motor->driver_enabled = 1;
+            DMMotorSendSpecialCmd(DM_CMD_MOTOR_MODE, motor);
             continue;
         }
 
-        if (motor->work_state == DM_WORK_ZERO_TORQUE || motor->stop_flag == MOTOR_STOP)
+        if (motor->work_state == DM_WORK_ZERO_TORQUE || motor->stop_flag == MOTOR_STOP ||
+            !motor->driver_enabled || !DMMotorIsOnline(motor, DM_FEEDBACK_TIMEOUT_MS, 3u))
         {
             PackAndSendMIT(motor, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
             continue;

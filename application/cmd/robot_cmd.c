@@ -8,6 +8,8 @@
 
 #include "robot_def.h"
 #include "robot_cmd.h"
+#include "interlock_gpio.h"
+#include <math.h>
 #include "remote_control.h"
 #include "message_center.h"
 #include "general_def.h"
@@ -24,7 +26,13 @@ static Vision_Recv_s *vision_recv_data;
 #define RC_STICK_DEADBAND 20
 #define RC_MAX_VALUE 660.0f
 
-static RC_ctrl_t *rc_data;
+static RC_ctrl_t rc_data;
+static uint8_t input_valid;
+static uint8_t can1_recovering;
+static uint8_t friction_enabled;
+static uint8_t trigger_released;
+static uint8_t stage_advance_edge, unmount_edge;
+static uint32_t stage_started_ms;
 
 /* Pub/Sub 及双板 CANComm 句柄 */
 #ifdef GIMBAL_BOARD
@@ -77,8 +85,114 @@ static uint8_t pending_reset_shoot = 0;
 
 __attribute__((weak)) void HeavyHardwareInterlockUpdate(Heavy_Interlock_Input_s *in)
 {
-    (void)in;
-    /* 硬件落座/锁扣/先导/支路检测接线后, 在外部重载本函数写入实测值 */
+    ReadInterlockPins(in);
+}
+
+/* 许可连续四个控制周期为真才生效，失效立即撤销。每次从全零样本开始。 */
+static void SampleInterlocks(void)
+{
+    static uint8_t stable[sizeof(Heavy_Interlock_Input_s)];
+    Heavy_Interlock_Input_s raw = {0};
+    HeavyHardwareInterlockUpdate(&raw);
+    uint8_t was_advance = interlock_in.operator_stage_advance;
+    uint8_t was_unmount = interlock_in.operator_unmount_req;
+    for (size_t i = 0; i < sizeof(raw); ++i)
+    {
+        if (((const uint8_t *)&raw)[i] != 1u)
+            stable[i] = 0;
+        else if (stable[i] < 4u)
+            ++stable[i];
+        ((uint8_t *)&interlock_in)[i] = stable[i] >= 4u;
+    }
+    stage_advance_edge = interlock_in.operator_stage_advance && !was_advance;
+    unmount_edge = interlock_in.operator_unmount_req && !was_unmount;
+}
+
+static void DisarmFriction(void)
+{
+    friction_enabled = 0;
+    trigger_released = 0;
+}
+
+static uint8_t OperatorReady(void)
+{
+    return input_valid && (switch_is_mid(rc_data.rc.switch_left) || switch_is_up(rc_data.rc.switch_left));
+}
+
+static uint8_t LoadSecured(void)
+{
+    return interlock_in.seat_left && interlock_in.seat_right && interlock_in.lock_closed &&
+           interlock_in.pilot_valid && interlock_in.load_transferred;
+}
+
+static uint8_t BusHealthy(void)
+{
+    const CAN_Bus_Status_s *bus = CANGetBusStatus(&hcan1);
+    return !can1_recovering && !bus->bus_off && !bus->error_passive && !chassis_fetch_data.can2_bus_off &&
+           !chassis_fetch_data.fault_latched && chassis_fetch_data.all_wheels_online;
+}
+
+static uint8_t GimbalAuthorized(void)
+{
+    return interlock_in.g_branch_ok && (!HEAVY_ENABLE_REFEREE ||
+           (chassis_fetch_data.referee_online && chassis_fetch_data.power_mgmt_gimbal_out));
+}
+
+static uint8_t FBranchOff(void)
+{
+    return interlock_in.f_power_off_confirmed && !interlock_in.f_branch_ok && shoot_fetch_data.all_absent;
+}
+
+/* 出现对接迹象后只能通过检查阶段松爪，避免留在抓取阶段绕过许可。 */
+static uint8_t DockDetected(void)
+{
+    return interlock_in.seat_left || interlock_in.seat_right || interlock_in.pilot_valid ||
+           interlock_in.load_transferred;
+}
+
+static uint8_t ReleaseAllowed(void)
+{
+    return LoadSecured() && BusHealthy() && GimbalAuthorized() && FBranchOff() &&
+           chassis_fetch_data.is_stationary && gimbal_fetch_data.pitch_online &&
+           gripper_fetch_data.online && gripper_fetch_data.driver_enabled &&
+           gripper_fetch_data.error_state == 1u && interlock_in.operator_release_permit;
+}
+
+static uint8_t MountedSafe(void)
+{
+    return LoadSecured() && BusHealthy() && GimbalAuthorized() && gimbal_fetch_data.pitch_online &&
+           interlock_in.gantry_stowed_locked && interlock_in.gantry_power_off_confirmed &&
+           gantry_fetch_data.all_absent && gripper_fetch_data.disable_confirmed &&
+           !gripper_fetch_data.driver_enabled && !gripper_fetch_data.disable_fault;
+}
+
+/* 切换输入源、失联、撤销许可和阶段切换后均要求先释放再操作。 */
+static uint8_t FrictionRequested(uint8_t mouse, uint8_t pressed)
+{
+    static uint8_t last_source;
+    if (mouse != last_source)
+        DisarmFriction();
+    last_source = mouse;
+    if (!MountedSafe() || !interlock_in.f_branch_ok || interlock_in.f_power_off_confirmed ||
+        !interlock_in.speed_module_online || !interlock_in.operator_turret_arm ||
+        !shoot_fetch_data.all_online || (HEAVY_ENABLE_REFEREE &&
+        (!chassis_fetch_data.referee_online || !chassis_fetch_data.power_mgmt_shooter_out)))
+    {
+        DisarmFriction();
+        return 0;
+    }
+    if (!pressed)
+    {
+        trigger_released = 1;
+        if (!mouse)
+            friction_enabled = 0;
+    }
+    else if (trigger_released)
+    {
+        trigger_released = 0;
+        friction_enabled = !friction_enabled;
+    }
+    return friction_enabled;
 }
 
 static int16_t ApplyStickDeadband(int16_t raw)
@@ -160,6 +274,8 @@ static void EnterStage(Heavy_Stage_e next_stage)
         gimbal_cmd_send.pitch_ref_deg = gimbal_fetch_data.pitch_angle_deg;
     }
 
+    DisarmFriction();
+    stage_started_ms = HAL_GetTick();
     current_stage = next_stage;
     ApplyCanStagePolicy(current_stage);
     LOGINFO("[cmd] stage -> %d", (int)current_stage);
@@ -170,104 +286,74 @@ static void EnterStage(Heavy_Stage_e next_stage)
  */
 static void UpdateStageMachine(void)
 {
-    HeavyHardwareInterlockUpdate(&interlock_in);
-
-    const CAN_Bus_Status_s *can1_st = CANGetBusStatus(&hcan1);
-    uint8_t can1_healthy = !can1_st->bus_off;
-    uint8_t seated = (interlock_in.seat_left && interlock_in.seat_right &&
-                      interlock_in.lock_closed && interlock_in.pilot_valid)
-                         ? 1u
-                         : 0u;
-    uint8_t g_auth = (HEAVY_ENABLE_REFEREE && chassis_fetch_data.referee_online)
-                         ? chassis_fetch_data.power_mgmt_gimbal_out
-                         : interlock_in.g_branch_ok;
-    uint8_t can_ready = (seated && interlock_in.g_branch_ok && g_auth &&
-                         gimbal_fetch_data.pitch_online && can1_healthy)
-                            ? 1u
-                            : 0u;
-
-    uint8_t advance_req = interlock_in.operator_stage_advance;
+    SampleInterlocks();
+    uint8_t advance = stage_advance_edge || HEAVY_ENABLE_AUTO_HANDOVER;
+    uint8_t unmount = unmount_edge;
     if (stage_request_pending)
     {
         stage_request_pending = 0;
-        if (requested_stage == STAGE_UNMOUNT_PREP && current_stage == STAGE_MOUNTED_RUN)
-            interlock_in.operator_unmount_req = 1;
-        else if (requested_stage != current_stage)
-            advance_req = 1;
+        if ((current_stage == STAGE_GRAB_CARRY && requested_stage == STAGE_CHECK_RELEASE) ||
+            (current_stage == STAGE_CHECK_RELEASE && requested_stage == STAGE_HANDOVER_CONFIRM))
+            advance = 1;
+        if (current_stage == STAGE_MOUNTED_RUN && requested_stage == STAGE_UNMOUNT_PREP)
+            unmount = 1;
     }
 
-#if HEAVY_ENABLE_AUTO_HANDOVER
-    advance_req = 1;
-#endif
+    if (!OperatorReady() || !BusHealthy() || !chassis_fetch_data.is_stationary)
+        return;
 
+    uint8_t observed = HAL_GetTick() - stage_started_ms >= MOTOR_ABSENT_CONFIRM_MS;
     switch (current_stage)
     {
     case STAGE_GRAB_CARRY:
-        if (advance_req &&
-            chassis_fetch_data.is_stationary &&
-            seated &&
-            interlock_in.load_transferred &&
-            g_auth)
-        {
+        if (advance && LoadSecured() && FBranchOff() && gantry_fetch_data.all_online &&
+            !gantry_fetch_data.sync_fault && gripper_fetch_data.online && gripper_fetch_data.driver_enabled &&
+            gripper_desired_hold_mode == GRIPPER_CLOSE)
             EnterStage(STAGE_CHECK_RELEASE);
-        }
         break;
 
     case STAGE_CHECK_RELEASE:
-        /* 丢失先导或锁扣时严禁继续推进交接 */
-        if (advance_req &&
-            can_ready &&
-            interlock_in.gantry_stowed_locked)
-        {
+        if (advance && ReleaseAllowed() && interlock_in.gantry_stowed_locked &&
+            gantry_fetch_data.all_online && !gantry_fetch_data.sync_fault &&
+            gripper_desired_hold_mode == GRIPPER_OPEN &&
+            fabsf(gripper_fetch_data.position_rad - GRIPPER_OPEN_POS_RAD) <= GRIPPER_OPEN_TOLERANCE_RAD)
             EnterStage(STAGE_HANDOVER_CONFIRM);
-        }
         break;
 
     case STAGE_HANDOVER_CONFIRM:
-        /* 必须同时满足: 龙门架支路电压已降 + CAN1 健康 + 0x208 持续在线 + 0x201~0x204 持续消失 + DM 已禁能 */
-        if (interlock_in.gantry_power_off_confirmed &&
-            gantry_fetch_data.all_absent &&
-            gimbal_fetch_data.pitch_online &&
-            can1_healthy &&
-            !gripper_fetch_data.driver_enabled)
-        {
+        if (observed && MountedSafe() && FBranchOff())
             EnterStage(STAGE_MOUNTED_RUN);
-        }
         break;
 
     case STAGE_MOUNTED_RUN:
-        if (interlock_in.operator_unmount_req && chassis_fetch_data.is_stationary)
-        {
-            interlock_in.operator_unmount_req = 0;
+        if (unmount)
             EnterStage(STAGE_UNMOUNT_PREP);
-        }
         break;
 
     case STAGE_UNMOUNT_PREP:
-        /* 反向拆卸: 验证三台云台 C620 (0x205~0x207) 持续退网后才允许恢复龙门架与 DM */
-        if (shoot_fetch_data.all_absent && chassis_fetch_data.is_stationary)
-        {
+        if (observed && FBranchOff() && LoadSecured())
             EnterStage(STAGE_GRAB_CARRY);
-        }
         break;
 
     default:
-        EnterStage(STAGE_GRAB_CARRY);
+        input_valid = 0;
         break;
     }
-
-    interlock_in.operator_stage_advance = 0;
 }
 
 static void SetSafeStopOutputs(void)
 {
     robot_state = ROBOT_STOP;
+    DisarmFriction();
 
     chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
     chassis_cmd_send.vx = 0.0f;
     chassis_cmd_send.vy = 0.0f;
     chassis_cmd_send.wz = 0.0f;
-    chassis_cmd_send.clear_fault_req = 1u;
+    /* 故障或掉线造成的被动停机不能代替操作手主动复位。 */
+    chassis_cmd_send.clear_fault_req = input_valid && switch_is_down(rc_data.rc.switch_left);
+    if (gripper_desired_hold_mode == GRIPPER_OPEN)
+        gripper_desired_hold_mode = GRIPPER_ZERO_TORQUE;
 
     gantry_cmd_send.x_vel_aps = 0.0f;
     gantry_cmd_send.z_vel_aps = 0.0f;
@@ -297,7 +383,7 @@ static void SetSafeStopOutputs(void)
  */
 static void RemoteControlSet(void)
 {
-    if (!RemoteControlIsOnline() || switch_is_down(rc_data[TEMP].rc.switch_left))
+    if (!OperatorReady())
     {
         SetSafeStopOutputs();
         return;
@@ -306,11 +392,11 @@ static void RemoteControlSet(void)
     robot_state = ROBOT_READY;
     chassis_cmd_send.clear_fault_req = 0u;
 
-    int16_t rx = ApplyStickDeadband(rc_data[TEMP].rc.rocker_r_);
-    int16_t ry = ApplyStickDeadband(rc_data[TEMP].rc.rocker_r1);
-    int16_t lx = ApplyStickDeadband(rc_data[TEMP].rc.rocker_l_);
-    int16_t ly = ApplyStickDeadband(rc_data[TEMP].rc.rocker_l1);
-    int16_t dial = ApplyStickDeadband(rc_data[TEMP].rc.dial);
+    int16_t rx = ApplyStickDeadband(rc_data.rc.rocker_r_);
+    int16_t ry = ApplyStickDeadband(rc_data.rc.rocker_r1);
+    int16_t lx = ApplyStickDeadband(rc_data.rc.rocker_l_);
+    int16_t ly = ApplyStickDeadband(rc_data.rc.rocker_l1);
+    int16_t dial = ApplyStickDeadband(rc_data.rc.dial);
 
     /* 默认安全清零, 再按阶段与拨杆赋予许可 */
     chassis_cmd_send.vx = 0.0f;
@@ -324,7 +410,7 @@ static void RemoteControlSet(void)
     shoot_cmd_send.shoot_rate = 2.0f;
 
     /* 图传/云台 20KG PWM 舵机在左中档由侧边拨轮微调俯仰视角 */
-    if (switch_is_mid(rc_data[TEMP].rc.switch_left) && dial != 0)
+    if (switch_is_mid(rc_data.rc.switch_left) && dial != 0)
     {
         gimbal_cmd_send.cam_servo_deg += (float)dial * 0.0005f;
         LIMIT_MIN_MAX(gimbal_cmd_send.cam_servo_deg, CAM_SERVO_MIN_ANGLE_DEG, CAM_SERVO_MAX_ANGLE_DEG);
@@ -334,7 +420,7 @@ static void RemoteControlSet(void)
     {
     case STAGE_GRAB_CARRY:
         gimbal_cmd_send.gimbal_mode = GIMBAL_OFFLINE;
-        if (switch_is_mid(rc_data[TEMP].rc.switch_left))
+        if (switch_is_mid(rc_data.rc.switch_left))
         {
             /* 常规搬运驾驶: 龙门架保持零速, 夹爪维持当前抓持状态 */
             chassis_cmd_send.chassis_mode = CHASSIS_DRIVE;
@@ -344,9 +430,9 @@ static void RemoteControlSet(void)
             gantry_cmd_send.gantry_mode = GANTRY_HOLD;
             gripper_cmd_send.gripper_mode = gripper_desired_hold_mode;
         }
-        else if (switch_is_up(rc_data[TEMP].rc.switch_left))
+        else if (switch_is_up(rc_data.rc.switch_left))
         {
-            if (switch_is_up(rc_data[TEMP].rc.switch_right))
+            if (switch_is_up(rc_data.rc.switch_right))
             {
                 /* 工作台低速精对位 */
                 chassis_cmd_send.chassis_mode = CHASSIS_FINE_ALIGN;
@@ -366,7 +452,7 @@ static void RemoteControlSet(void)
 
                 if (dial > 200)
                     gripper_desired_hold_mode = GRIPPER_CLOSE;
-                else if (dial < -200)
+                else if (dial < -200 && !DockDetected())
                     gripper_desired_hold_mode = GRIPPER_OPEN;
                 gripper_cmd_send.gripper_mode = gripper_desired_hold_mode;
                 gripper_cmd_send.kp = GRIPPER_DEFAULT_KP;
@@ -382,17 +468,9 @@ static void RemoteControlSet(void)
         chassis_cmd_send.chassis_mode = CHASSIS_STOP_HOLD;
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
 
-        uint8_t seated = (interlock_in.seat_left && interlock_in.seat_right &&
-                          interlock_in.lock_closed && interlock_in.pilot_valid)
-                             ? 1u
-                             : 0u;
-        uint8_t release_allowed = (seated && interlock_in.load_transferred &&
-                                   interlock_in.g_branch_ok && gimbal_fetch_data.pitch_online &&
-                                   interlock_in.operator_release_permit)
-                                      ? 1u
-                                      : 0u;
+        uint8_t release_allowed = ReleaseAllowed();
 
-        if (switch_is_up(rc_data[TEMP].rc.switch_left))
+        if (switch_is_up(rc_data.rc.switch_left))
         {
             gantry_cmd_send.gantry_mode = GANTRY_MANUAL;
             gantry_cmd_send.x_vel_aps = ((float)ry / RC_MAX_VALUE) * GANTRY_X_MAX_APS;
@@ -430,7 +508,7 @@ static void RemoteControlSet(void)
         chassis_cmd_send.vy = -10.0f * (float)rx;
         chassis_cmd_send.wz = -10.0f * (float)lx;
 
-        if (gimbal_fetch_data.pitch_online)
+        if (MountedSafe() && interlock_in.operator_turret_arm)
         {
             gimbal_cmd_send.gimbal_mode = GIMBAL_ACTIVE;
             gimbal_cmd_send.pitch_ref_deg += 0.0008f * (float)ly;
@@ -441,16 +519,8 @@ static void RemoteControlSet(void)
             gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         }
 
-        uint8_t f_auth = (HEAVY_ENABLE_REFEREE && chassis_fetch_data.referee_online)
-                             ? chassis_fetch_data.power_mgmt_shooter_out
-                             : 1u;
-        uint8_t shoot_permitted = (f_auth &&
-                                   (!HEAVY_ENABLE_AUTO_HANDOVER ||
-                                    (interlock_in.f_branch_ok && interlock_in.speed_module_online && interlock_in.operator_turret_arm)))
-                                      ? 1u
-                                      : 0u;
-
-        if (!shoot_permitted || !switch_is_up(rc_data[TEMP].rc.switch_left) || switch_is_down(rc_data[TEMP].rc.switch_right))
+        uint8_t requested = switch_is_up(rc_data.rc.switch_left) && !switch_is_down(rc_data.rc.switch_right);
+        if (!FrictionRequested(0, requested))
         {
             shoot_cmd_send.shoot_mode = SHOOT_STANDBY;
             shoot_cmd_send.friction_mode = FRICTION_OFF;
@@ -463,7 +533,7 @@ static void RemoteControlSet(void)
             if (dial > 300)
                 shoot_cmd_send.load_mode = LOAD_REVERSE;
             else if (dial < -300)
-                shoot_cmd_send.load_mode = switch_is_up(rc_data[TEMP].rc.switch_right) ? LOAD_BURSTFIRE : LOAD_1_BULLET;
+                shoot_cmd_send.load_mode = switch_is_up(rc_data.rc.switch_right) ? LOAD_BURSTFIRE : LOAD_1_BULLET;
             else
                 shoot_cmd_send.load_mode = LOAD_STOP;
         }
@@ -486,14 +556,14 @@ static void RemoteControlSet(void)
 
 #if HEAVY_ENABLE_MOUSE_KEY
 /**
- * @brief 图传/键鼠控制预留入口 (HEAVY_ENABLE_MOUSE_KEY == 1 时启用, 遵循同一分阶段互锁状态机)
+ * @brief 图传/键鼠控制入口 (HEAVY_ENABLE_MOUSE_KEY == 1 时启用, 遵循同一分阶段互锁状态机)
  *        WASD=底盘平动, Shift=精对位, 鼠标X=底盘旋转, 鼠标滚轮Z=图传舵机俯仰
  *        抓取/检查期: Q/E=龙门架X, R/F=龙门架Z, Z=夹爪闭合, X=夹爪松开(检查期受互锁约束)
  *        装好运行期:   鼠标Y=云台俯仰, G=摩擦轮开关, 左键=单发(Ctrl+左键连发), V=拨弹反转
  */
 static void MouseKeySet(void)
 {
-    if (!RemoteControlIsOnline() || switch_is_down(rc_data[TEMP].rc.switch_left))
+    if (!OperatorReady())
     {
         SetSafeStopOutputs();
         return;
@@ -502,10 +572,10 @@ static void MouseKeySet(void)
     robot_state = ROBOT_READY;
     chassis_cmd_send.clear_fault_req = 0u;
 
-    const Key_t key = rc_data[TEMP].key[KEY_PRESS];
+    const Key_t key = rc_data.key[KEY_PRESS];
     float vx_cmd = (float)((int)key.w - (int)key.s) * 6000.0f;
     float vy_cmd = (float)((int)key.a - (int)key.d) * 6000.0f;
-    float wz_cmd = -(float)rc_data[TEMP].mouse.x * 20.0f;
+    float wz_cmd = -(float)rc_data.mouse.x * 20.0f;
 
     chassis_cmd_send.vx = 0.0f;
     chassis_cmd_send.vy = 0.0f;
@@ -517,9 +587,9 @@ static void MouseKeySet(void)
     shoot_cmd_send.load_mode = LOAD_STOP;
     shoot_cmd_send.shoot_rate = 2.0f;
 
-    if (rc_data[TEMP].mouse.z != 0)
+    if (rc_data.mouse.z != 0)
     {
-        gimbal_cmd_send.cam_servo_deg += (float)rc_data[TEMP].mouse.z * 0.05f;
+        gimbal_cmd_send.cam_servo_deg += (float)rc_data.mouse.z * 0.05f;
         LIMIT_MIN_MAX(gimbal_cmd_send.cam_servo_deg, CAM_SERVO_MIN_ANGLE_DEG, CAM_SERVO_MAX_ANGLE_DEG);
     }
 
@@ -545,7 +615,7 @@ static void MouseKeySet(void)
 
         if (key.z)
             gripper_desired_hold_mode = GRIPPER_CLOSE;
-        else if (key.x)
+        else if (key.x && !DockDetected())
             gripper_desired_hold_mode = GRIPPER_OPEN;
         gripper_cmd_send.gripper_mode = gripper_desired_hold_mode;
         gripper_cmd_send.kp = GRIPPER_DEFAULT_KP;
@@ -558,15 +628,7 @@ static void MouseKeySet(void)
         chassis_cmd_send.chassis_mode = CHASSIS_STOP_HOLD;
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
 
-        uint8_t seated = (interlock_in.seat_left && interlock_in.seat_right &&
-                          interlock_in.lock_closed && interlock_in.pilot_valid)
-                             ? 1u
-                             : 0u;
-        uint8_t release_allowed = (seated && interlock_in.load_transferred &&
-                                   interlock_in.g_branch_ok && gimbal_fetch_data.pitch_online &&
-                                   interlock_in.operator_release_permit)
-                                      ? 1u
-                                      : 0u;
+        uint8_t release_allowed = ReleaseAllowed();
 
         if (key.q || key.e || key.r || key.f)
         {
@@ -604,10 +666,10 @@ static void MouseKeySet(void)
         chassis_cmd_send.vy = vy_cmd;
         chassis_cmd_send.wz = wz_cmd;
 
-        if (gimbal_fetch_data.pitch_online)
+        if (MountedSafe() && interlock_in.operator_turret_arm)
         {
             gimbal_cmd_send.gimbal_mode = GIMBAL_ACTIVE;
-            gimbal_cmd_send.pitch_ref_deg -= (float)rc_data[TEMP].mouse.y * 0.01f;
+            gimbal_cmd_send.pitch_ref_deg -= (float)rc_data.mouse.y * 0.01f;
             LIMIT_MIN_MAX(gimbal_cmd_send.pitch_ref_deg, PITCH_MIN_ANGLE_DEG, PITCH_MAX_ANGLE_DEG);
         }
         else
@@ -615,17 +677,7 @@ static void MouseKeySet(void)
             gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         }
 
-        uint8_t f_auth = (HEAVY_ENABLE_REFEREE && chassis_fetch_data.referee_online)
-                             ? chassis_fetch_data.power_mgmt_shooter_out
-                             : 1u;
-        uint8_t shoot_permitted = (f_auth &&
-                                   (!HEAVY_ENABLE_AUTO_HANDOVER ||
-                                    (interlock_in.f_branch_ok && interlock_in.speed_module_online && interlock_in.operator_turret_arm)))
-                                      ? 1u
-                                      : 0u;
-        uint8_t fric_toggle = (rc_data[TEMP].key_count[KEY_PRESS][Key_G] & 1u);
-
-        if (!shoot_permitted || !fric_toggle)
+        if (!FrictionRequested(1, key.g))
         {
             shoot_cmd_send.shoot_mode = SHOOT_STANDBY;
             shoot_cmd_send.friction_mode = FRICTION_OFF;
@@ -637,7 +689,7 @@ static void MouseKeySet(void)
             shoot_cmd_send.friction_mode = FRICTION_ON;
             if (key.v)
                 shoot_cmd_send.load_mode = LOAD_REVERSE;
-            else if (rc_data[TEMP].mouse.press_l)
+            else if (rc_data.mouse.press_l)
                 shoot_cmd_send.load_mode = key.ctrl ? LOAD_BURSTFIRE : LOAD_1_BULLET;
             else
                 shoot_cmd_send.load_mode = LOAD_STOP;
@@ -674,7 +726,8 @@ void RobotCMDInit(void)
     memset(&shoot_fetch_data, 0, sizeof(shoot_fetch_data));
     memset(&interlock_in, 0, sizeof(interlock_in));
 
-    rc_data = RemoteControlInit(&huart1);
+    RemoteControlInit(&huart1);
+    DisarmFriction();
 #if HEAVY_ENABLE_VISION
     vision_recv_data = VisionInit(&huart8);
 #endif
@@ -736,23 +789,41 @@ void RobotCMDTask(void)
     SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
 
     /* CAN1 Bus-Off 保护性恢复 */
-    if (CANGetBusStatus(&hcan1)->bus_off)
+    can1_recovering = CANGetBusStatus(&hcan1)->bus_off;
+    if (can1_recovering)
     {
         CANBusRecover(&hcan1);
     }
 
+    input_valid = RemoteControlRead(&rc_data);
     UpdateStageMachine();
 #if HEAVY_ENABLE_VISION
     (void)vision_recv_data;
 #endif
 #if HEAVY_ENABLE_MOUSE_KEY
-    if (switch_is_up(rc_data[TEMP].rc.switch_left) && switch_is_down(rc_data[TEMP].rc.switch_right))
+    if (switch_is_up(rc_data.rc.switch_left) && switch_is_down(rc_data.rc.switch_right))
         MouseKeySet();
     else
         RemoteControlSet();
 #else
     RemoteControlSet();
 #endif
+
+    /* 互锁撤销时，禁止继续下发先前锁存的松爪和运动目标。 */
+    if (current_stage == STAGE_CHECK_RELEASE && !ReleaseAllowed())
+    {
+        if (gripper_desired_hold_mode == GRIPPER_OPEN)
+        {
+            gripper_desired_hold_mode = GRIPPER_ZERO_TORQUE;
+            gripper_cmd_send.gripper_mode = GRIPPER_ZERO_TORQUE;
+        }
+        if (gantry_cmd_send.gantry_mode == GANTRY_MANUAL)
+            gantry_cmd_send.gantry_mode = GANTRY_HOLD;
+    }
+    if (current_stage == STAGE_MOUNTED_RUN && !MountedSafe())
+        SetSafeStopOutputs();
+    if (gimbal_cmd_send.gimbal_mode != GIMBAL_ACTIVE)
+        gimbal_cmd_send.pitch_ref_deg = gimbal_fetch_data.pitch_angle_deg;
 
     /* 写入并消费一次性会话重置标志 */
     gantry_cmd_send.reset_session = pending_reset_gantry;
@@ -787,7 +858,7 @@ void RobotCMDRequestStage(Heavy_Stage_e target_stage)
     stage_request_pending = 1u;
 }
 
-Heavy_Interlock_Input_s *RobotCMDGetInterlockInput(void)
+const Heavy_Interlock_Input_s *RobotCMDGetInterlockInput(void)
 {
     return &interlock_in;
 }

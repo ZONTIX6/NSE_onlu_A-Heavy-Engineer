@@ -2,6 +2,24 @@
 
 NSE战队27赛季重装
 
+## 重装控制与回归测试
+
+工程保留单板主配置、双板条件编译、FreeRTOS 任务和 Pub/Sub 消息。功能开关在 [robot_def.h](application/robot_def.h)。未配置实车互锁时，默认只运行抓取搬运阶段。仿真输入只存在于测试程序。
+
+### 接线和阶段推进
+
+- 数字传感器先在板级配置为输入并确认断线电平，再在 [interlock_gpio.h](application/cmd/interlock_gpio.h) 中按字段、端口、引脚、有效电平逐项登记。当前表为空。ADC 或总线采样可在板级实现同名强函数 `HeavyHardwareInterlockUpdate`，每个周期填写新鲜且有效的信号，缺省为 0。只读接口 `RobotCMDGetInterlockInput()` 返回滤波结果。
+- 左右落座、锁扣、先导、承重转移、龙门架收妥和各支路状态均为独立输入。许可连续 4 个控制周期有效后采信，失效立即撤销。F 支路断电必须有单独的 `f_power_off_confirmed`，禁止从 `f_branch_ok` 取反推断。电源切换及机械防坠由外部硬件负责，固件只管理指令和发送许可。
+- 手动推进使用 `operator_stage_advance` 上升沿，拆卸使用 `operator_unmount_req` 上升沿。也可由上层调用 `RobotCMDRequestStage` 请求相邻阶段。急停、总线异常、未停稳或不满足互锁时请求作废。自动交接开关只影响推进请求。
+- 检查阶段的松爪和退让需要持续的 `operator_release_permit` 和有效的承重及反馈。转入交接确认还需要实际开爪位置与收妥信号。开爪容差暂设 0.05 rad，须按机构标定。夹爪禁能每 20 ms 重试，约 100 ms 未确认会上报 `disable_fault`，继续等待有效禁能应答。断电前须确认驱动器能回报状态 0。
+- 上装需要人工使能 `operator_turret_arm`。摩擦轮还需要 F 支路、测速、三台电机反馈和相应许可。退出控制模式、急停或许可失效后，先释放 G 或退回遥控关闭档，再重新操作。四轮联停后须等反馈正常，遥控在线且左拨杆拨下才清除锁存。
+
+### 输入与验证
+
+- USART1 保留 DBUS 安全开关。开启 `HEAVY_ENABLE_MOUSE_KEY` 后左上右下进入键鼠模式。默认使用 DBUS 键鼠。另开 `HEAVY_MOUSE_KEY_VIDEO` 可接独立图传，`HEAVY_VIDEO_UART` 暂指向 USART2，接线前核对端口、波特率和 DMA，避免与其他设备共用。图传丢失 100 ms 后禁止键鼠控制。数据格式采用 [RoboMaster 2026 通信协议 V1.1.0 第 42–43 页](https://bbs-web-static.robomaster.com/502f6389eb64439c942327f56c8289cc1766051819355/RoboMaster%202026%20%E6%9C%BA%E7%94%B2%E5%A4%A7%E5%B8%88%E9%AB%98%E6%A0%A1%E7%B3%BB%E5%88%97%E8%B5%9B%E9%80%9A%E4%BF%A1%E5%8D%8F%E8%AE%AE%20V1.1.0%EF%BC%8820251217%EF%BC%89.pdf#page=42) 的 0x0304，赛季变更时需复核。
+- 裁判接口为 USART6。开启 `HEAVY_ENABLE_REFEREE` 后，0x0201 超过 300 ms 未更新即撤销对应许可。底盘取 50 W 与有效裁判限额的较小值。模型功率须用台架仪表验证。
+- 在仓库根目录使用 Python 3 和本机 GCC 运行 `python tests/run.py`。测试编译实际 C 源码并替代 HAL、时钟和通信接口，覆盖功率、四轮联停、反馈断流、禁能失败、串口和交接。上车前仍需在机械支撑、无悬吊负载的台架上核实信号极性、驱动器应答、CAN 时序、实际功耗及故障恢复。
+
 ## A板适配说明
 
 本项目是跃鹿 `basic_framework` 对 RoboMaster A 型开发板的适配版本，改进自：

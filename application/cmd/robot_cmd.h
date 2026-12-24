@@ -24,9 +24,9 @@ Heavy_Stage_e RobotCMDGetStage(void);
 void RobotCMDRequestStage(Heavy_Stage_e target_stage);
 
 /**
- * @brief 获取硬件互锁输入结构体指针(供外部采样或台架调试读写)
+ * @brief 获取硬件互锁输入结构体指针(只读，采样请实现下方钩子)
  */
-Heavy_Interlock_Input_s *RobotCMDGetInterlockInput(void);
+const Heavy_Interlock_Input_s *RobotCMDGetInterlockInput(void);
 
 /**
  * @brief 弱定义硬件互锁采样钩子: 接入落座/锁扣/先导/支路检测 GPIO 或 ADC 后可在板级文件重载

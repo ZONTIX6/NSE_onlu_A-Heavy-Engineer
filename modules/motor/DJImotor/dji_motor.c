@@ -1,5 +1,6 @@
 #include "dji_motor.h"
 #include "general_def.h"
+#include "robot_def.h"
 #include "bsp_dwt.h"
 #include "bsp_log.h"
 #include <math.h>
@@ -108,21 +109,24 @@ static void MotorSenderGrouping(DJIMotorInstance *motor, CAN_Init_Config_s *conf
 
 static void DecodeDJIMotor(CANInstance *_instance)
 {
-    if (_instance->rx_len != 8u)
-        return;
-
-    uint8_t *rxbuff = _instance->rx_buff;
     DJIMotorInstance *motor = (DJIMotorInstance *)_instance->id;
-    DJI_Motor_Measure_s *measure = &motor->measure;
-
-    uint16_t raw_ecd = (uint16_t)(((uint16_t)rxbuff[0] << 8) | rxbuff[1]);
-    if (raw_ecd >= 8192u)
+    motor->last_activity_ms = _instance->last_rx_ms;
+    uint8_t *rxbuff = _instance->rx_buff;
+    if (_instance->rx_len != 8u || rxbuff[0] >= 0x20u)
+    {
+        motor->session_rx_cnt = 0;
         return;
+    }
 
+    DJI_Motor_Measure_s *measure = &motor->measure;
+    uint16_t raw_ecd = (uint16_t)(((uint16_t)rxbuff[0] << 8) | rxbuff[1]);
     DaemonReload(motor->daemon);
     motor->dt = DWT_GetDeltaT(&motor->feed_cnt);
+    if (_instance->last_rx_ms - motor->last_rx_ms > MOTOR_ONLINE_MAX_AGE_MS)
+        motor->session_rx_cnt = 0;
     motor->last_rx_ms = _instance->last_rx_ms;
-    motor->session_rx_cnt++;
+    if (motor->session_rx_cnt < UINT32_MAX)
+        ++motor->session_rx_cnt;
 
     if (!measure->first_frame_flag)
     {
@@ -171,6 +175,7 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
     DJIMotorInstance *instance = (DJIMotorInstance *)malloc(sizeof(DJIMotorInstance));
     memset(instance, 0, sizeof(DJIMotorInstance));
 
+    instance->last_activity_ms = HAL_GetTick();
     instance->motor_type = config->motor_type;
     instance->motor_settings = config->controller_setting_init_config;
 
@@ -291,6 +296,7 @@ void DJIMotorResetSession(DJIMotorInstance *motor)
     PIDReset(&motor->motor_controller.speed_PID);
     PIDReset(&motor->motor_controller.current_PID);
 
+    uint32_t mask = __get_PRIMASK();
     __disable_irq();
     motor->measure.first_frame_flag = 0;
     motor->measure.total_round = 0;
@@ -299,29 +305,29 @@ void DJIMotorResetSession(DJIMotorInstance *motor)
     motor->measure.real_current = 0;
     motor->session_rx_cnt = 0;
     motor->last_rx_ms = 0;
-    __enable_irq();
+    motor->last_activity_ms = HAL_GetTick();
+    __set_PRIMASK(mask);
 }
 
 uint8_t DJIMotorIsOnline(DJIMotorInstance *motor, uint32_t max_age_ms, uint32_t min_valid_cnt)
 {
     if (motor == NULL)
         return 0;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
     uint32_t rx_cnt = motor->session_rx_cnt;
-    uint32_t last_ms = motor->last_rx_ms;
-    if (rx_cnt < min_valid_cnt || rx_cnt == 0u)
-        return 0;
-    return ((HAL_GetTick() - last_ms) <= max_age_ms) ? 1u : 0u;
+    uint32_t age = HAL_GetTick() - motor->last_rx_ms;
+    __set_PRIMASK(mask);
+    return rx_cnt && rx_cnt >= min_valid_cnt && age <= max_age_ms;
 }
 
 uint8_t DJIMotorIsAbsent(DJIMotorInstance *motor, uint32_t absent_ms)
 {
-    if (motor == NULL)
-        return 1;
-    uint32_t rx_cnt = motor->session_rx_cnt;
-    uint32_t last_ms = motor->last_rx_ms;
-    if (rx_cnt == 0u)
-        return 1;
-    return ((HAL_GetTick() - last_ms) >= absent_ms) ? 1u : 0u;
+    if (!motor)
+        return 0;
+    uint32_t last = motor->last_activity_ms;
+    uint32_t elapsed = HAL_GetTick() - last;
+    return elapsed >= absent_ms && last == motor->last_activity_ms;
 }
 
 void DJIMotorSetGroupPowerLimit(DJI_Sender_Group_e group, float max_power_w)
@@ -331,60 +337,63 @@ void DJIMotorSetGroupPowerLimit(DJI_Sender_Group_e group, float max_power_w)
     group_power_limit_w[group] = (max_power_w > 0.0f) ? max_power_w : 0.0f;
 }
 
-/**
- * @brief 对开启了功率限制的分组(如底盘四轮 CAN2 0x200)做统一二次功率缩放
- */
-static void ApplyGroupPowerLimit(DJI_Sender_Group_e group, float slot_cmd[4], DJIMotorInstance *slot_motor[4])
+/* 按最终发往 CAN 的整数指令估算总功率，制动回馈不抵扣其他轮的消耗。 */
+static float GroupPowerAtScale(const float cmd[4], const float rpm[4], uint8_t active, float scale)
 {
-    float max_power = group_power_limit_w[group];
-    if (max_power <= 0.0f)
+    float total = 0.0f;
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        if (!(active & (1u << i)))
+            continue;
+        float current = (float)(int16_t)(cmd[i] * scale);
+        float power = DJI_POWER_K1 * current * current + DJI_POWER_K2 * rpm[i] * rpm[i] +
+                      DJI_POWER_TORQUE_COEF * DJI_POWER_MECH_COEF * rpm[i] * current + DJI_POWER_CONST;
+        if (!isfinite(power))
+            return INFINITY;
+        if (power > 0.0f)
+            total += power;
+    }
+    return total;
+}
+
+static void ApplyGroupPowerLimit(DJI_Sender_Group_e group, float cmd[4], DJIMotorInstance *motors[4])
+{
+    float limit = group_power_limit_w[group];
+    if (limit <= 0.0f)
         return;
 
-    float est_power[4] = {0};
-    float total_power = 0.0f;
-
-    for (uint8_t n = 0; n < 4; ++n)
+    /* 固定本次迭代的轮速，避免接收中断改变二分搜索的功率曲线。 */
+    float rpm[4] = {0};
+    uint8_t active = 0;
+    for (unsigned i = 0; i < 4; ++i)
     {
-        if (slot_motor[n] == NULL || slot_motor[n]->stop_flag == MOTOR_STOP)
-            continue;
-
-        float w_rpm = slot_motor[n]->measure.speed_aps / RPM_2_ANGLE_PER_SEC;
-        float cmd = slot_cmd[n];
-        float p = DJI_POWER_K1 * cmd * cmd +
-                  DJI_POWER_K2 * w_rpm * w_rpm +
-                  DJI_POWER_TORQUE_COEF * DJI_POWER_MECH_COEF * w_rpm * cmd +
-                  DJI_POWER_CONST;
-        est_power[n] = p;
-        if (p > 0.0f)
-            total_power += p;
+        if (motors[i] && motors[i]->stop_flag != MOTOR_STOP)
+        {
+            active |= (uint8_t)(1u << i);
+            rpm[i] = motors[i]->measure.speed_aps / RPM_2_ANGLE_PER_SEC;
+        }
+        else
+            cmd[i] = 0.0f;
     }
-
-    if (total_power <= max_power || total_power <= 1e-3f)
+    if (GroupPowerAtScale(cmd, rpm, active, 1.0f) <= limit)
         return;
 
-    float scale = max_power / total_power;
-    for (uint8_t n = 0; n < 4; ++n)
+    /* 只缩小原指令。保留功率模型校验通过的比例，不对单轮方程单独选根。
+       若零电流损耗已超预算，保守撤销驱动，不为凑功率反向施力。 */
+    float low = 0.0f, high = 1.0f;
+    if (GroupPowerAtScale(cmd, rpm, active, 0.0f) <= limit)
     {
-        if (slot_motor[n] == NULL || slot_motor[n]->stop_flag == MOTOR_STOP)
-            continue;
-        if (est_power[n] <= 0.0f)
-            continue;
-
-        float target_p = est_power[n] * scale;
-        float w_rpm = slot_motor[n]->measure.speed_aps / RPM_2_ANGLE_PER_SEC;
-        float a = DJI_POWER_K1;
-        float b = DJI_POWER_TORQUE_COEF * DJI_POWER_MECH_COEF * w_rpm;
-        float c = DJI_POWER_K2 * w_rpm * w_rpm + DJI_POWER_CONST - target_p;
-        float disc = b * b - 4.0f * a * c;
-        if (disc < 0.0f)
-            disc = 0.0f;
-
-        float limited = (slot_cmd[n] >= 0.0f) ? ((-b + sqrtf(disc)) / (2.0f * a))
-                                              : ((-b - sqrtf(disc)) / (2.0f * a));
-        float max_cmd = MotorMaxCmd(slot_motor[n]->motor_type);
-        LIMIT_MIN_MAX(limited, -max_cmd, max_cmd);
-        slot_cmd[n] = limited;
+        for (unsigned step = 0; step < 12; ++step)
+        {
+            float mid = (low + high) * 0.5f;
+            if (GroupPowerAtScale(cmd, rpm, active, mid) <= limit)
+                low = mid;
+            else
+                high = mid;
+        }
     }
+    for (unsigned i = 0; i < 4; ++i)
+        cmd[i] *= low;
 }
 
 void DJIMotorControl(void)
