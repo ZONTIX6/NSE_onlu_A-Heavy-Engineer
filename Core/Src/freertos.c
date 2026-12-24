@@ -28,7 +28,6 @@
 #include "motor_task.h"
 #include "daemon.h"
 #include "robot.h"
-#include "mpu6500.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -48,11 +47,9 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
-osThreadId ledTaskHandle;
 osThreadId robotTaskHandle;
 osThreadId motorTaskHandle;
 osThreadId daemonTaskHandle;
-osThreadId insTaskHandle;
 /* USER CODE END Variables */
 osThreadId defaultTaskHandle;
 
@@ -64,8 +61,6 @@ void StartMOTORTASK(void const *argument);
 void StartDAEMONTASK(void const *argument);
 
 void StartROBOTTASK(void const *argument);
-
-void StartINSTASK(void const * argument);
 
 /* USER CODE END FunctionPrototypes */
 
@@ -130,10 +125,7 @@ void MX_FREERTOS_Init(void) {
   daemonTaskHandle = osThreadCreate(osThread(daemontask), NULL);
 
   osThreadDef(robottask, StartROBOTTASK, osPriorityNormal, 0, 1024);
-  defaultTaskHandle = osThreadCreate(osThread(robottask), NULL);
-
-  osThreadDef(instask, StartINSTASK, osPriorityNormal, 0, 1024);
-  insTaskHandle = osThreadCreate(osThread(instask), NULL);
+  robotTaskHandle = osThreadCreate(osThread(robottask), NULL);
   /* USER CODE END RTOS_THREADS */
 
 }
@@ -183,16 +175,6 @@ void StartROBOTTASK(void const *argument)
     // 200Hz
     RobotTask();
     osDelay(5);
-  }
-}
-
-void StartINSTASK(void const * argument)
-{
-  while (1)
-  {
-    // 200Hz
-    INS_Task();
-    osDelay(1);
   }
 }
 /* USER CODE END Application */

@@ -340,8 +340,7 @@ void MX_TIM5_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM5_Init 2 */
-  HAL_TIM_Encoder_Start(&htim5, TIM_CHANNEL_ALL);
-  HAL_TIM_Base_Start_IT(&htim5);
+
   /* USER CODE END TIM5_Init 2 */
 
 }
@@ -386,8 +385,7 @@ void MX_TIM8_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM8_Init 2 */
-  HAL_TIM_Encoder_Start(&htim8, TIM_CHANNEL_ALL);
-  HAL_TIM_Base_Start_IT(&htim8);
+
   /* USER CODE END TIM8_Init 2 */
 
 }

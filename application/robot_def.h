@@ -44,9 +44,10 @@
 #define HEAVY_ENABLE_SHOOT 1        // CAN1 可拆发射 (M3508 ID 5/6/7, RX 0x205~0x207)
 #define HEAVY_ENABLE_CAM_SERVO 1    // TIM4_CH1 (PD12) 20KG 图传/云台 PWM 舵机
 #define HEAVY_ENABLE_POWER_LIMIT 1  // CAN2 四轮 50W 统一功率限制
-#define HEAVY_ENABLE_REFEREE 0      // 暂时关闭: 接入 USART6 裁判串口并校验协议后改为 1
-#define HEAVY_ENABLE_VISION 0       // 暂时关闭: 接入 UART8 视觉自瞄后改为 1
-#define HEAVY_ENABLE_GANTRY_SYNC 0  // 暂时关闭: 标定双侧方向与回零基准后再开启双驱同步闭环
+#define HEAVY_ENABLE_REFEREE 0       // 暂时关闭: 接入 USART6 裁判/图传串口并校验协议后改为 1
+#define HEAVY_ENABLE_VISION 0        // 暂时关闭: 接入 UART8 视觉自瞄后改为 1
+#define HEAVY_ENABLE_MOUSE_KEY 0     // 暂时关闭: 接入图传键鼠并确认按键映射后改为 1
+#define HEAVY_ENABLE_GANTRY_SYNC 0   // 暂时关闭: 标定双侧方向与回零基准后再开启双驱同步闭环
 #define HEAVY_ENABLE_AUTO_HANDOVER 0 // 暂时关闭: 硬件落座/锁扣/支路采样就绪后再开启自动交接
 
 /* ========================== 硬件 ID 与通道映射 ========================== */
@@ -83,13 +84,10 @@
 #define CAM_SERVO_DEFAULT_ANGLE_DEG 90.0f
 
 /* ========================== 机械与控制参数 ========================== */
-/* 底盘几何与运动学 (X 型四全向轮) */
-#define CHASSIS_DRIVE_OMNI_X
-#define CHASSIS_CMD_DIR_TRIM_DEG (-45.0f) // 平动命令方向零偏修正 (deg)
+/* 底盘几何与运动学 (麦克纳姆轮) */
+#define CHASSIS_CMD_DIR_TRIM_DEG 0.0f     // 平动命令方向零偏修正 (deg, 麦轮默认 0)
 #define WHEEL_BASE 350.0f                 // 纵向轴距 (mm)
 #define TRACK_WIDTH 300.0f                // 横向轮距 (mm)
-#define RADIUS_WHEEL 60.0f                // 轮子半径 (mm)
-#define REDUCTION_RATIO_WHEEL 19.0f       // M3508 减速比
 #define CHASSIS_POWER_LIMIT_DEFAULT 50.0f // RMUL 2027 重装装配前后底盘均限 50 W
 #define CHASSIS_MAX_WHEEL_APS 24000.0f    // 单轮最大目标角速度 (deg/s, 约 4000 rpm)
 #define CHASSIS_FINE_ALIGN_SCALE 0.35f    // 工作台精对位降速系数
@@ -130,13 +128,6 @@ typedef enum
     ROBOT_STOP = 0,
     ROBOT_READY,
 } Robot_Status_e;
-
-typedef enum
-{
-    APP_OFFLINE = 0,
-    APP_ONLINE,
-    APP_ERROR,
-} App_Status_e;
 
 /**
  * @brief RMUL 2027 重装 CAN 分阶段调度状态 (严格对应方案第 2 节状态转移表)

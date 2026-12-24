@@ -3,7 +3,6 @@
  * @brief RMUL 2027 重装可拆卸 42mm 发射应用
  *        - CAN1 可拆段 3x M3508 (ID 5=左摩擦轮, 6=右摩擦轮, 7=拨弹)
  *        - 与 Gimbal GM6020(ID 4) 共用 CAN1 0x1FF (Group 0) 唯一发送者, 不重复发包
- *        - 移除原步兵 M2006、17mm 弹速分支与弹舱盖逻辑
  */
 
 #include "shoot.h"

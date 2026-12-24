@@ -484,6 +484,182 @@ static void RemoteControlSet(void)
     }
 }
 
+#if HEAVY_ENABLE_MOUSE_KEY
+/**
+ * @brief 图传/键鼠控制预留入口 (HEAVY_ENABLE_MOUSE_KEY == 1 时启用, 遵循同一分阶段互锁状态机)
+ *        WASD=底盘平动, Shift=精对位, 鼠标X=底盘旋转, 鼠标滚轮Z=图传舵机俯仰
+ *        抓取/检查期: Q/E=龙门架X, R/F=龙门架Z, Z=夹爪闭合, X=夹爪松开(检查期受互锁约束)
+ *        装好运行期:   鼠标Y=云台俯仰, G=摩擦轮开关, 左键=单发(Ctrl+左键连发), V=拨弹反转
+ */
+static void MouseKeySet(void)
+{
+    if (!RemoteControlIsOnline() || switch_is_down(rc_data[TEMP].rc.switch_left))
+    {
+        SetSafeStopOutputs();
+        return;
+    }
+
+    robot_state = ROBOT_READY;
+    chassis_cmd_send.clear_fault_req = 0u;
+
+    const Key_t key = rc_data[TEMP].key[KEY_PRESS];
+    float vx_cmd = (float)((int)key.w - (int)key.s) * 6000.0f;
+    float vy_cmd = (float)((int)key.a - (int)key.d) * 6000.0f;
+    float wz_cmd = -(float)rc_data[TEMP].mouse.x * 20.0f;
+
+    chassis_cmd_send.vx = 0.0f;
+    chassis_cmd_send.vy = 0.0f;
+    chassis_cmd_send.wz = 0.0f;
+    gantry_cmd_send.x_vel_aps = 0.0f;
+    gantry_cmd_send.z_vel_aps = 0.0f;
+    shoot_cmd_send.shoot_mode = SHOOT_OFF;
+    shoot_cmd_send.friction_mode = FRICTION_OFF;
+    shoot_cmd_send.load_mode = LOAD_STOP;
+    shoot_cmd_send.shoot_rate = 2.0f;
+
+    if (rc_data[TEMP].mouse.z != 0)
+    {
+        gimbal_cmd_send.cam_servo_deg += (float)rc_data[TEMP].mouse.z * 0.05f;
+        LIMIT_MIN_MAX(gimbal_cmd_send.cam_servo_deg, CAM_SERVO_MIN_ANGLE_DEG, CAM_SERVO_MAX_ANGLE_DEG);
+    }
+
+    switch (current_stage)
+    {
+    case STAGE_GRAB_CARRY:
+        gimbal_cmd_send.gimbal_mode = GIMBAL_OFFLINE;
+        chassis_cmd_send.chassis_mode = key.shift ? CHASSIS_FINE_ALIGN : CHASSIS_DRIVE;
+        chassis_cmd_send.vx = vx_cmd;
+        chassis_cmd_send.vy = vy_cmd;
+        chassis_cmd_send.wz = wz_cmd;
+
+        if (key.q || key.e || key.r || key.f)
+        {
+            gantry_cmd_send.gantry_mode = GANTRY_MANUAL;
+            gantry_cmd_send.x_vel_aps = (float)((int)key.q - (int)key.e) * (GANTRY_X_MAX_APS * 0.5f);
+            gantry_cmd_send.z_vel_aps = (float)((int)key.r - (int)key.f) * (GANTRY_Z_MAX_APS * 0.5f);
+        }
+        else
+        {
+            gantry_cmd_send.gantry_mode = GANTRY_HOLD;
+        }
+
+        if (key.z)
+            gripper_desired_hold_mode = GRIPPER_CLOSE;
+        else if (key.x)
+            gripper_desired_hold_mode = GRIPPER_OPEN;
+        gripper_cmd_send.gripper_mode = gripper_desired_hold_mode;
+        gripper_cmd_send.kp = GRIPPER_DEFAULT_KP;
+        gripper_cmd_send.kd = GRIPPER_DEFAULT_KD;
+        gripper_cmd_send.target_torque_nm = 0.0f;
+        break;
+
+    case STAGE_CHECK_RELEASE:
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_STOP_HOLD;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+
+        uint8_t seated = (interlock_in.seat_left && interlock_in.seat_right &&
+                          interlock_in.lock_closed && interlock_in.pilot_valid)
+                             ? 1u
+                             : 0u;
+        uint8_t release_allowed = (seated && interlock_in.load_transferred &&
+                                   interlock_in.g_branch_ok && gimbal_fetch_data.pitch_online &&
+                                   interlock_in.operator_release_permit)
+                                      ? 1u
+                                      : 0u;
+
+        if (key.q || key.e || key.r || key.f)
+        {
+            gantry_cmd_send.gantry_mode = GANTRY_MANUAL;
+            gantry_cmd_send.x_vel_aps = (float)((int)key.q - (int)key.e) * (GANTRY_X_MAX_APS * 0.5f);
+            gantry_cmd_send.z_vel_aps = (float)((int)key.r - (int)key.f) * (GANTRY_Z_MAX_APS * 0.5f);
+        }
+        else
+        {
+            gantry_cmd_send.gantry_mode = GANTRY_HOLD;
+        }
+
+        if (key.x && release_allowed)
+            gripper_desired_hold_mode = GRIPPER_OPEN;
+        else if (key.z)
+            gripper_desired_hold_mode = GRIPPER_CLOSE;
+        gripper_cmd_send.gripper_mode = gripper_desired_hold_mode;
+        break;
+    }
+
+    case STAGE_HANDOVER_CONFIRM:
+        chassis_cmd_send.chassis_mode = CHASSIS_STOP_HOLD;
+        gantry_cmd_send.gantry_mode = GANTRY_POWER_OFF;
+        gripper_cmd_send.gripper_mode = GRIPPER_TX_OFF;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+        break;
+
+    case STAGE_MOUNTED_RUN:
+    {
+        gantry_cmd_send.gantry_mode = GANTRY_POWER_OFF;
+        gripper_cmd_send.gripper_mode = GRIPPER_TX_OFF;
+
+        chassis_cmd_send.chassis_mode = key.shift ? CHASSIS_FINE_ALIGN : CHASSIS_DRIVE;
+        chassis_cmd_send.vx = vx_cmd;
+        chassis_cmd_send.vy = vy_cmd;
+        chassis_cmd_send.wz = wz_cmd;
+
+        if (gimbal_fetch_data.pitch_online)
+        {
+            gimbal_cmd_send.gimbal_mode = GIMBAL_ACTIVE;
+            gimbal_cmd_send.pitch_ref_deg -= (float)rc_data[TEMP].mouse.y * 0.01f;
+            LIMIT_MIN_MAX(gimbal_cmd_send.pitch_ref_deg, PITCH_MIN_ANGLE_DEG, PITCH_MAX_ANGLE_DEG);
+        }
+        else
+        {
+            gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+        }
+
+        uint8_t f_auth = (HEAVY_ENABLE_REFEREE && chassis_fetch_data.referee_online)
+                             ? chassis_fetch_data.power_mgmt_shooter_out
+                             : 1u;
+        uint8_t shoot_permitted = (f_auth &&
+                                   (!HEAVY_ENABLE_AUTO_HANDOVER ||
+                                    (interlock_in.f_branch_ok && interlock_in.speed_module_online && interlock_in.operator_turret_arm)))
+                                      ? 1u
+                                      : 0u;
+        uint8_t fric_toggle = (rc_data[TEMP].key_count[KEY_PRESS][Key_G] & 1u);
+
+        if (!shoot_permitted || !fric_toggle)
+        {
+            shoot_cmd_send.shoot_mode = SHOOT_STANDBY;
+            shoot_cmd_send.friction_mode = FRICTION_OFF;
+            shoot_cmd_send.load_mode = LOAD_STOP;
+        }
+        else
+        {
+            shoot_cmd_send.shoot_mode = SHOOT_ON;
+            shoot_cmd_send.friction_mode = FRICTION_ON;
+            if (key.v)
+                shoot_cmd_send.load_mode = LOAD_REVERSE;
+            else if (rc_data[TEMP].mouse.press_l)
+                shoot_cmd_send.load_mode = key.ctrl ? LOAD_BURSTFIRE : LOAD_1_BULLET;
+            else
+                shoot_cmd_send.load_mode = LOAD_STOP;
+        }
+        break;
+    }
+
+    case STAGE_UNMOUNT_PREP:
+        chassis_cmd_send.chassis_mode = CHASSIS_STOP_HOLD;
+        gantry_cmd_send.gantry_mode = GANTRY_POWER_OFF;
+        gripper_cmd_send.gripper_mode = GRIPPER_TX_OFF;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+        shoot_cmd_send.shoot_mode = SHOOT_OFF;
+        break;
+
+    default:
+        SetSafeStopOutputs();
+        break;
+    }
+}
+#endif
+
 void RobotCMDInit(void)
 {
     memset(&chassis_cmd_send, 0, sizeof(chassis_cmd_send));
@@ -566,7 +742,17 @@ void RobotCMDTask(void)
     }
 
     UpdateStageMachine();
+#if HEAVY_ENABLE_VISION
+    (void)vision_recv_data;
+#endif
+#if HEAVY_ENABLE_MOUSE_KEY
+    if (switch_is_up(rc_data[TEMP].rc.switch_left) && switch_is_down(rc_data[TEMP].rc.switch_right))
+        MouseKeySet();
+    else
+        RemoteControlSet();
+#else
     RemoteControlSet();
+#endif
 
     /* 写入并消费一次性会话重置标志 */
     gantry_cmd_send.reset_session = pending_reset_gantry;

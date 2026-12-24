@@ -2,9 +2,8 @@
  * @file chassis.c
  * @brief RMUL 2027 重装底盘应用 (单 A 板, CAN2 同总线四轮 M3508: 1=LF, 2=LB, 3=RB, 4=RF)
  *        特性:
- *        - 唯一发送者 DJI_GROUP_CAN2_200 (0x200), 统一读取四轮反馈、解算与 50W 限功率
- *        - 不注册框架自定义超级电容 (0x301/0x302), 避免无用总线流量
- *        - 保留四轮联停: 任一轮失联或 CAN2 Bus-Off 立刻全停并锁存, 四轮恢复且回安全态后解锁
+ *        - 唯一发送者 DJI_GROUP_CAN2_200 (0x200), 统一读取四轮反馈、麦轮解算与 50W 限功率
+ *        - 四轮联停: 任一轮失联或 CAN2 Bus-Off 立刻全停并锁存, 四轮恢复且回安全态后解锁
  */
 
 #include "chassis.h"
@@ -23,9 +22,7 @@
 
 #define HALF_WHEEL_BASE (WHEEL_BASE / 2.0f)
 #define HALF_TRACK_WIDTH (TRACK_WIDTH / 2.0f)
-#define LF_CENTER ((HALF_TRACK_WIDTH + HALF_WHEEL_BASE) * DEGREE_2_RAD)
-#define COS45 0.70710678f
-#define OMNI_L (LF_CENTER)
+#define MECANUM_L ((HALF_TRACK_WIDTH + HALF_WHEEL_BASE) * DEGREE_2_RAD)
 
 #ifdef CHASSIS_BOARD
 #include "can_comm.h"
@@ -152,14 +149,16 @@ void ChassisInit(void)
 }
 
 /**
- * @brief X 型四全向轮正运动学解算与同比例轮速限幅
+ * @brief 麦克纳姆轮正运动学解算与同比例轮速限幅
+ *        坐标系: +vx 前进, +vy 左移, +wz 逆时针; 四轮外装 MOTOR_DIRECTION_NORMAL
+ *        标准 O-top/X-着地麦轮排布; 若实车辊子反向安装, 将 vy 项符号取反
  */
-static void OmniCalculate(float vx, float vy, float wz)
+static void MecanumCalculate(float vx, float vy, float wz)
 {
-    vt_rf = vx * COS45 + vy * COS45 + wz * OMNI_L;
-    vt_lf = -vx * COS45 + vy * COS45 + wz * OMNI_L;
-    vt_lb = -vx * COS45 - vy * COS45 + wz * OMNI_L;
-    vt_rb = vx * COS45 - vy * COS45 + wz * OMNI_L;
+    vt_lf = -vx + vy + wz * MECANUM_L;
+    vt_rf = vx + vy + wz * MECANUM_L;
+    vt_lb = -vx - vy + wz * MECANUM_L;
+    vt_rb = vx - vy + wz * MECANUM_L;
 
     float peak = fmaxf(fmaxf(fabsf(vt_lf), fabsf(vt_lb)), fmaxf(fabsf(vt_rb), fabsf(vt_rf)));
     if (peak > CHASSIS_MAX_WHEEL_APS && peak > 1e-3f)
@@ -296,7 +295,7 @@ void ChassisTask(void)
         chassis_vx = cmd_vx * cos_theta - cmd_vy * sin_theta;
         chassis_vy = cmd_vx * sin_theta + cmd_vy * cos_theta;
 
-        OmniCalculate(chassis_vx, chassis_vy, cmd_wz);
+        MecanumCalculate(chassis_vx, chassis_vy, cmd_wz);
 
         DJIMotorSetRef(motor_lf, vt_lf);
         DJIMotorSetRef(motor_lb, vt_lb);

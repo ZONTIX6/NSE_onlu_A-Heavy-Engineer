@@ -3,7 +3,6 @@
  * @brief RMUL 2027 重装可拆卸云台应用
  *        - CAN1 可拆段 GM6020 俯仰电机 (ID 4 -> 0x1FF 槽4 电压指令, RX 0x208)
  *        - 独立 PWM 20KG 图传/云台舵机 (TIM4_CH1 -> PD12, 不占电机 CAN)
- *        - 移除原步兵 Yaw 电机、测试用 motor_lf、板载 IMU 强绑定与 RTT 刷屏
  */
 
 #include "gimbal.h"
