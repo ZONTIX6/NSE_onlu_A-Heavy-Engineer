@@ -115,6 +115,7 @@ application/gimbal/gimbal.c \
 application/chassis/chassis.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
+application/cmd/auto_mount.c \
 application/gantry/gantry.c \
 application/gripper/gripper.c \
 application/robot.c \

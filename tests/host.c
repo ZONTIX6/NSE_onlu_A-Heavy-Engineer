@@ -109,6 +109,7 @@ static USARTInstance test_uart;
 #undef ONE_BOARD
 #define GIMBAL_BOARD
 #endif
+#include "auto_mount.c"
 #include "robot_cmd.c"
 #if TEST_DUAL
 #undef GIMBAL_BOARD
@@ -812,6 +813,187 @@ static void test_handover(void)
     assert(current_stage == STAGE_GRAB_CARRY);
 }
 
+static void test_auto_mount(void)
+{
+    /* 验证 gantry.c 的 GANTRY_AUTO_POS 柔顺限流与 Z 两档对称反号前馈 */
+    static DJIMotorInstance m[4];
+    memset(m, 0, sizeof(m));
+    for (int i = 0; i < 4; ++i)
+    {
+        m[i].session_rx_cnt = 10;
+        m[i].last_rx_ms = tick;
+        gantry_motors[i] = &m[i];
+    }
+    gantry_xl = &m[0];
+    gantry_xr = &m[1];
+    gantry_zl = &m[2];
+    gantry_zr = &m[3];
+    gantry_cmd_recv = (Gantry_Ctrl_Cmd_s){0};
+    gantry_cmd_recv.gantry_mode = GANTRY_HOLD;
+    gantry_cmd_recv.reference_valid = 0;
+    GantryTask();
+    gantry_cmd_recv.reference_valid = 1;
+    GantryTask();
+    assert(gantry_feedback_data.referenced);
+
+    gantry_cmd_recv.gantry_mode = GANTRY_AUTO_POS;
+    gantry_cmd_recv.x_target_mm = 100.0f;
+    gantry_cmd_recv.z_target_mm = 50.0f;
+    gantry_cmd_recv.x_compliance_scale = MOUNT_X_COMPLIANCE_SOFT;
+    gantry_cmd_recv.z_load_state = 0;
+    GantryTask();
+    assert(fabsf(gantry_xl->motor_controller.speed_PID.MaxOut - GANTRY_X_SPEED_MAX_OUT * MOUNT_X_COMPLIANCE_SOFT) < 1e-2f);
+    assert(fabsf(gantry_xr->motor_controller.speed_PID.MaxOut - gantry_xl->motor_controller.speed_PID.MaxOut) < 1e-2f);
+    assert(fabsf(z_ff_left_current - GANTRY_Z_FF_EMPTY_CURRENT * GANTRY_Z_FF_SIGN) < 1e-2f);
+    assert(fabsf(z_ff_right_current + z_ff_left_current) < 1e-2f);
+
+    gantry_cmd_recv.z_load_state = 1;
+    GantryTask();
+    assert(fabsf(z_ff_left_current - GANTRY_Z_FF_LOADED_CURRENT * GANTRY_Z_FF_SIGN) < 1e-2f);
+    assert(fabsf(z_ff_right_current + z_ff_left_current) < 1e-2f);
+
+    /* 验证 S5 全流程与 RobotCMDTask / STAGE_CHECK_RELEASE 互锁协同 */
+    AutoMountInit();
+    current_stage = STAGE_GRAB_CARRY;
+    returning_with_load = 0;
+    dock_latched = 0;
+    sample = (Heavy_Interlock_Input_s){0};
+    sample.f_power_off_confirmed = 1;
+    sample.g_branch_ok = 1;
+    sample.operator_release_permit = 1;
+    sample.gantry_motion_clear = 1;
+    sample.gantry_reference_valid = 1;
+    chassis_fetch_data.all_wheels_online = chassis_fetch_data.is_stationary = 1;
+    chassis_fetch_data.referee_online = chassis_fetch_data.power_mgmt_gimbal_out = 1;
+    chassis_fetch_data.power_mgmt_chassis_out = 1;
+    gantry_fetch_data = (Gantry_Upload_Data_s){.online_mask = 0x0Fu, .all_online = 1, .referenced = 0};
+    gripper_fetch_data = (Gripper_Upload_Data_s){.online = 1, .driver_enabled = 1, .error_state = 1, .position_rad = 0.5f};
+    gimbal_fetch_data.pitch_online = 1;
+    shoot_fetch_data.all_absent = 1;
+
+    reset_operator();
+    sample_cycles(4);
+    assert(!RobotCMDStartAutoMount() && RobotCMDGetAutoMountFault() == AUTO_MOUNT_FAULT_PRECHECK);
+
+    gantry_fetch_data.referenced = 1;
+    dbus(RC_SW_UP, RC_SW_DOWN, 0, 0);
+#if TEST_VIDEO
+    video_ms = tick;
+    memset(&video_input[0], 0, sizeof(video_input[0]));
+#endif
+    memset(&rc_ctrl[0].key[0], 0, sizeof(rc_ctrl[0].key[0]));
+    cycle();
+    assert(RobotCMDStartAutoMount() == 1u && AutoMountGetState() == AUTO_MOUNT_ALIGN_OPEN);
+
+    uint8_t seen_spiral = 0, seen_overpress = 0, seen_release = 0, seen_retract = 0;
+    uint8_t pocket_unpinned = 0, gimbal_locked = 0;
+    for (int step = 0; step < 3500 && AutoMountIsActive(); ++step)
+    {
+#if TEST_VIDEO
+        video_ms = tick;
+#endif
+        dbus(RC_SW_UP, RC_SW_DOWN, 0, 0);
+        if (gimbal_locked)
+        {
+            sample.seat_left = sample.seat_right = sample.lock_closed = 1;
+            sample.pilot_valid = sample.load_transferred = 1;
+        }
+        cycle();
+        Heavy_AutoMount_State_e st = AutoMountGetState();
+        if (st == AUTO_MOUNT_SPIRAL_SEARCH)
+            seen_spiral = 1;
+        if (st == AUTO_MOUNT_OVERPRESS_LOCK)
+            seen_overpress = 1;
+        if (st == AUTO_MOUNT_RELEASE_OPEN)
+            seen_release = 1;
+        if (st == AUTO_MOUNT_RETRACT_CLEAR)
+            seen_retract = 1;
+
+        if (gantry_cmd_send.gantry_mode == GANTRY_AUTO_POS)
+        {
+            gantry_fetch_data.x_pos_mm += (gantry_cmd_send.x_target_mm - gantry_fetch_data.x_pos_mm) * 0.035f;
+            gantry_fetch_data.z_pos_mm += (gantry_cmd_send.z_target_mm - gantry_fetch_data.z_pos_mm) * 0.035f;
+        }
+        float gr_target = gripper_fetch_data.position_rad;
+        if (gripper_cmd_send.gripper_mode == GRIPPER_OPEN)
+            gr_target = GRIPPER_OPEN_POS_RAD;
+        else if (gripper_cmd_send.gripper_mode == GRIPPER_CLOSE)
+            gr_target = GRIPPER_CLOSE_POS_RAD;
+        else if (gripper_cmd_send.gripper_mode == GRIPPER_MANUAL)
+            gr_target = gripper_cmd_send.target_pos_rad;
+
+        if (!pocket_unpinned)
+        {
+            if (gantry_fetch_data.x_pos_mm > MOUNT_X_STAND_MM + 6.0f &&
+                gantry_fetch_data.z_pos_mm > MOUNT_Z_STAND_MM + 4.0f)
+                pocket_unpinned = 1;
+            else if (gr_target > 0.72f)
+                gr_target = 0.72f;
+        }
+        float prev_gr = gripper_fetch_data.position_rad;
+        gripper_fetch_data.position_rad += (gr_target - gripper_fetch_data.position_rad) * 0.08f;
+        gripper_fetch_data.velocity_rad_s = (gripper_fetch_data.position_rad - prev_gr) / 0.005f;
+
+        if (!gimbal_locked && gripper_desired_hold_mode == GRIPPER_CLOSE &&
+            gantry_fetch_data.z_pos_mm <= MOUNT_Z_DOCK_MM - 2.0f &&
+            fabsf(gantry_fetch_data.x_pos_mm - MOUNT_X_DOCK_MM) <= 10.0f)
+            gimbal_locked = 1;
+    }
+
+    assert(RobotCMDGetAutoMountState() == AUTO_MOUNT_DONE);
+    assert(RobotCMDGetAutoMountFault() == AUTO_MOUNT_FAULT_NONE);
+    assert(current_stage == STAGE_CHECK_RELEASE);
+    assert(seen_spiral && seen_overpress && seen_release && seen_retract);
+    assert(fabsf(gantry_fetch_data.x_pos_mm - MOUNT_X_CLEAR_MM) <= MOUNT_POS_TOL_MM);
+    assert(fabsf(gantry_fetch_data.z_pos_mm - MOUNT_Z_CLEAR_MM) <= MOUNT_POS_TOL_MM);
+
+    /* 验证搬运期操作手手动拨杆/摇杆接管立即中止且维持 GRIPPER_CLOSE 不坠落 */
+    current_stage = STAGE_GRAB_CARRY;
+    returning_with_load = 0;
+    dock_latched = 0;
+    sample.seat_left = sample.seat_right = sample.lock_closed = sample.pilot_valid = sample.load_transferred = 0;
+    sample.dock_clear = 1;
+    sample_cycles(4);
+    AutoMountResetToIdle();
+    gantry_fetch_data.x_pos_mm = 0.0f;
+    gantry_fetch_data.z_pos_mm = 0.0f;
+    gripper_fetch_data.position_rad = GRIPPER_OPEN_POS_RAD;
+    dbus(RC_SW_UP, RC_SW_DOWN, 0, 0);
+#if TEST_VIDEO
+    video_ms = tick;
+#endif
+    cycle();
+    assert(RobotCMDStartAutoMount() == 1u);
+    while (AutoMountGetState() != AUTO_MOUNT_CARRY_TO_DOCK)
+    {
+#if TEST_VIDEO
+        video_ms = tick;
+#endif
+        dbus(RC_SW_UP, RC_SW_DOWN, 0, 0);
+        cycle();
+        if (gantry_cmd_send.gantry_mode == GANTRY_AUTO_POS)
+        {
+            gantry_fetch_data.x_pos_mm += (gantry_cmd_send.x_target_mm - gantry_fetch_data.x_pos_mm) * 0.04f;
+            gantry_fetch_data.z_pos_mm += (gantry_cmd_send.z_target_mm - gantry_fetch_data.z_pos_mm) * 0.04f;
+        }
+        float gr_target = gripper_fetch_data.position_rad;
+        if (gripper_cmd_send.gripper_mode == GRIPPER_OPEN)
+            gr_target = GRIPPER_OPEN_POS_RAD;
+        else if (gripper_cmd_send.gripper_mode == GRIPPER_CLOSE)
+            gr_target = GRIPPER_CLOSE_POS_RAD;
+        else if (gripper_cmd_send.gripper_mode == GRIPPER_MANUAL)
+            gr_target = gripper_cmd_send.target_pos_rad;
+        float prev_gr = gripper_fetch_data.position_rad;
+        gripper_fetch_data.position_rad += (gr_target - gripper_fetch_data.position_rad) * 0.1f;
+        gripper_fetch_data.velocity_rad_s = (gripper_fetch_data.position_rad - prev_gr) / 0.005f;
+    }
+    dbus(RC_SW_UP, RC_SW_MID, 300, 0);
+    cycle();
+    assert(RobotCMDGetAutoMountState() == AUTO_MOUNT_FAULT);
+    assert(RobotCMDGetAutoMountFault() == AUTO_MOUNT_FAULT_OPERATOR_ABORT);
+    assert(gripper_desired_hold_mode == GRIPPER_CLOSE && gripper_cmd_send.gripper_mode == GRIPPER_CLOSE);
+}
+
 #if TEST_DUAL
 static void test_dual(void)
 {
@@ -869,6 +1051,7 @@ int main(void)
     test_command_faults();
     test_dock();
     test_handover();
-    printf("PASS: power, CAN, DM, serial, interlocks, rearm (mouse=%d video=%d shoot=%d sync=%d)\n", TEST_MOUSE, TEST_VIDEO, TEST_SHOOT, TEST_SYNC);
+    test_auto_mount();
+    printf("PASS: power, CAN, DM, serial, interlocks, rearm, S5-auto-mount (mouse=%d video=%d shoot=%d sync=%d)\n", TEST_MOUSE, TEST_VIDEO, TEST_SHOOT, TEST_SYNC);
     return 0;
 }

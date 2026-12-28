@@ -8,6 +8,7 @@
 
 #include "robot_def.h"
 #include "robot_cmd.h"
+#include "auto_mount.h"
 #include "interlock_gpio.h"
 #include <math.h>
 #include <stdlib.h>
@@ -82,6 +83,13 @@ static uint8_t dock_latched, returning_with_load, raw_gantry_off;
 static uint8_t raw_stowed, raw_gripped;
 static uint8_t motion_armed, pickup_opened, pickup_closed;
 static uint8_t open_held, close_held;
+#if HEAVY_ENABLE_AUTO_MOUNT && !HEAVY_ENABLE_MOUSE_KEY
+static uint32_t auto_mount_rc_hold_start_ms = 0;
+static uint8_t auto_mount_rc_trigger_latched = 0;
+#endif
+#if HEAVY_ENABLE_AUTO_MOUNT && HEAVY_ENABLE_MOUSE_KEY
+static uint8_t auto_mount_key_trigger_latched = 0;
+#endif
 #if !HEAVY_ENABLE_SHOOT
 static volatile uint32_t last_f_activity_ms;
 static void ObserveFBranch(CANInstance *can)
@@ -179,6 +187,14 @@ static void RequireReset(void)
     motion_armed = pickup_opened = pickup_closed = 0;
     open_held = close_held = 0;
     reset_held = 0;
+#if HEAVY_ENABLE_AUTO_MOUNT && !HEAVY_ENABLE_MOUSE_KEY
+    auto_mount_rc_hold_start_ms = 0;
+    auto_mount_rc_trigger_latched = 0;
+#endif
+#if HEAVY_ENABLE_AUTO_MOUNT && HEAVY_ENABLE_MOUSE_KEY
+    auto_mount_key_trigger_latched = 0;
+#endif
+    AutoMountAbort(AUTO_MOUNT_FAULT_SAFETY_STOP);
     gripper_desired_hold_mode = GRIPPER_ZERO_TORQUE;
     DisarmFriction();
 }
@@ -260,6 +276,37 @@ static uint8_t OpenConfirmed(void)
 {
     return gripper_desired_hold_mode == GRIPPER_OPEN && GripperReady() &&
            fabsf(gripper_fetch_data.position_rad - GRIPPER_OPEN_POS_RAD) <= GRIPPER_OPEN_TOLERANCE_RAD;
+}
+
+static void FillAutoMountInput(AutoMount_Input_s *in)
+{
+    in->now_ms = HAL_GetTick();
+    in->current_stage = current_stage;
+    in->gantry = &gantry_fetch_data;
+    in->gripper = &gripper_fetch_data;
+    in->chassis_stationary = chassis_fetch_data.is_stationary;
+    in->load_secured = LoadSecured();
+    in->release_allowed = ReleaseAllowed();
+    in->open_confirmed = OpenConfirmed();
+    in->gripper_ready = GripperReady();
+    in->motion_armed = motion_armed;
+    in->gantry_motion_clear = interlock_in.gantry_motion_clear;
+    in->raw_gantry_off = raw_gantry_off;
+    in->raw_stowed = raw_stowed;
+    in->dock_detected = DockDetected();
+}
+
+static uint8_t RunAutoMountStep(void)
+{
+    AutoMount_Input_s am_in;
+    AutoMount_Action_s am_action;
+    FillAutoMountInput(&am_in);
+    if (!AutoMountStep(&am_in, &chassis_cmd_send, &gantry_cmd_send, &gripper_cmd_send,
+                       &gripper_desired_hold_mode, &am_action))
+        return 0u;
+    if (am_action.request_check_release)
+        RobotCMDRequestStage(STAGE_CHECK_RELEASE);
+    return 1u;
 }
 
 static uint8_t MountedSafe(void)
@@ -382,6 +429,14 @@ static void EnterStage(Heavy_Stage_e next_stage)
         gimbal_cmd_send.pitch_ref_deg = gimbal_fetch_data.pitch_angle_deg;
     }
 
+    if (next_stage != STAGE_CHECK_RELEASE)
+    {
+        if (AutoMountIsActive())
+            AutoMountAbort(AUTO_MOUNT_FAULT_SAFETY_STOP);
+        else if (AutoMountGetState() == AUTO_MOUNT_DONE)
+            AutoMountResetToIdle();
+    }
+
     DisarmFriction();
     stage_started_ms = HAL_GetTick();
     current_stage = next_stage;
@@ -473,12 +528,18 @@ static void SetSafeStopOutputs(void)
 
     gantry_cmd_send.x_vel_aps = 0.0f;
     gantry_cmd_send.z_vel_aps = 0.0f;
+    gantry_cmd_send.x_compliance_scale = 1.0f;
+    gantry_cmd_send.z_ff_enable = 0u;
+    gantry_cmd_send.z_load_state = 0u;
     uint8_t handling = current_stage == STAGE_GRAB_CARRY || current_stage == STAGE_CHECK_RELEASE ||
                        current_stage == STAGE_REACQUIRE;
     gantry_cmd_send.gantry_mode = handling ? GANTRY_ZERO_FORCE : GANTRY_POWER_OFF;
 
     gripper_cmd_send.gripper_mode = handling ? GRIPPER_ZERO_TORQUE : GRIPPER_TX_OFF;
+    gripper_cmd_send.kp = GRIPPER_DEFAULT_KP;
+    gripper_cmd_send.kd = GRIPPER_DEFAULT_KD;
     gripper_cmd_send.target_torque_nm = 0.0f;
+    AutoMountAbort(AUTO_MOUNT_FAULT_SAFETY_STOP);
 
     gimbal_cmd_send.gimbal_mode = (current_stage == STAGE_GRAB_CARRY) ? GIMBAL_OFFLINE : GIMBAL_ZERO_FORCE;
 
@@ -505,7 +566,8 @@ static void RequestGripper(uint8_t open, uint8_t close)
  *        左下或遥控离线 -> 全车急停安全态
  *        左中           -> 底盘常规驾驶 (交接/检查期强制驻车保持) + 图传舵机调节
  *        左上           -> 按当前阶段控制机构:
- *                          抓取/检查期: 右上=精对位行驶, 右中/右下=龙门架X/Z(右竖/左竖) + DM夹爪(拨轮)
+ *                          抓取/检查期: 右上=精对位行驶, 右中=龙门架X/Z(右竖/左竖)+DM夹爪(拨轮),
+ *                                       右下(未开键鼠)=S5自动装头模式(摇杆回中+拨轮上推0.5s启动; 拨轮下拉或动摇杆立即中止接管)
  *                          装好运行期:   底盘行驶 + 云台俯仰(左竖) + 发射(右中开摩擦轮, 拨轮上拨发弹)
  */
 static void RemoteControlSet(void)
@@ -531,10 +593,34 @@ static void RemoteControlSet(void)
     chassis_cmd_send.wz = 0.0f;
     gantry_cmd_send.x_vel_aps = 0.0f;
     gantry_cmd_send.z_vel_aps = 0.0f;
+    gantry_cmd_send.x_compliance_scale = 1.0f;
+    gantry_cmd_send.z_ff_enable = 0u;
+    gantry_cmd_send.z_load_state = 0u;
+    gripper_cmd_send.kp = GRIPPER_DEFAULT_KP;
+    gripper_cmd_send.kd = GRIPPER_DEFAULT_KD;
+    gripper_cmd_send.target_torque_nm = 0.0f;
     shoot_cmd_send.shoot_mode = SHOOT_OFF;
     shoot_cmd_send.friction_mode = FRICTION_OFF;
     shoot_cmd_send.load_mode = LOAD_STOP;
     shoot_cmd_send.shoot_rate = 2.0f;
+
+    uint8_t sticks_neutral = (rx == 0 && ry == 0 && lx == 0 && ly == 0);
+#if HEAVY_ENABLE_AUTO_MOUNT && !HEAVY_ENABLE_MOUSE_KEY
+    if (!(switch_is_up(rc_data.rc.switch_left) && switch_is_down(rc_data.rc.switch_right)) || dial <= 200)
+    {
+        auto_mount_rc_hold_start_ms = 0u;
+        if (dial <= 200)
+            auto_mount_rc_trigger_latched = 0u;
+    }
+#endif
+    if (AutoMountIsActive())
+    {
+        uint8_t allow_auto_switch = switch_is_up(rc_data.rc.switch_left) && switch_is_down(rc_data.rc.switch_right);
+        if (!allow_auto_switch || !sticks_neutral || dial < -300)
+        {
+            AutoMountAbort(AUTO_MOUNT_FAULT_OPERATOR_ABORT);
+        }
+    }
 
     /* 图传/云台 20KG PWM 舵机在左中档由侧边拨轮微调俯仰视角 */
     if (switch_is_mid(rc_data.rc.switch_left) && dial != 0)
@@ -569,6 +655,29 @@ static void RemoteControlSet(void)
                 gantry_cmd_send.gantry_mode = GANTRY_HOLD;
                 gripper_cmd_send.gripper_mode = gripper_desired_hold_mode;
             }
+#if HEAVY_ENABLE_AUTO_MOUNT && !HEAVY_ENABLE_MOUSE_KEY
+            else if (switch_is_down(rc_data.rc.switch_right))
+            {
+                /* S5 自动装头挡位: 摇杆回中并长推拨轮 0.5s 启动, 运行中任意摇杆/下拉拨轮/拨离挡位立即安全中止 */
+                chassis_cmd_send.chassis_mode = CHASSIS_STOP_HOLD;
+                if (!AutoMountIsActive() && sticks_neutral && dial > 450 && !auto_mount_rc_trigger_latched)
+                {
+                    uint32_t now = HAL_GetTick();
+                    if (auto_mount_rc_hold_start_ms == 0u)
+                        auto_mount_rc_hold_start_ms = now;
+                    else if (now - auto_mount_rc_hold_start_ms >= MOUNT_RC_TRIGGER_HOLD_MS)
+                    {
+                        auto_mount_rc_trigger_latched = 1u;
+                        RobotCMDStartAutoMount();
+                    }
+                }
+                if (!RunAutoMountStep())
+                {
+                    gantry_cmd_send.gantry_mode = GANTRY_HOLD;
+                    gripper_cmd_send.gripper_mode = gripper_desired_hold_mode;
+                }
+            }
+#endif
             else
             {
                 /* 底盘停车保持, 操作龙门架 X/Z 与 DM4310 夹爪 */
@@ -579,9 +688,6 @@ static void RemoteControlSet(void)
 
                 RequestGripper(dial < -200, dial > 200);
                 gripper_cmd_send.gripper_mode = gripper_desired_hold_mode;
-                gripper_cmd_send.kp = GRIPPER_DEFAULT_KP;
-                gripper_cmd_send.kd = GRIPPER_DEFAULT_KD;
-                gripper_cmd_send.target_torque_nm = 0.0f;
             }
         }
         break;
@@ -592,6 +698,9 @@ static void RemoteControlSet(void)
         /* 接口检查/松爪/收回: 四轮维持停车控制, 0x1FF 四槽保持零输出检查 0x208 */
         chassis_cmd_send.chassis_mode = CHASSIS_STOP_HOLD;
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+
+        if (current_stage == STAGE_CHECK_RELEASE && AutoMountIsActive() && RunAutoMountStep())
+            break;
 
         if (switch_is_up(rc_data.rc.switch_left))
         {
@@ -702,10 +811,36 @@ static void MouseKeySet(void)
     chassis_cmd_send.wz = 0.0f;
     gantry_cmd_send.x_vel_aps = 0.0f;
     gantry_cmd_send.z_vel_aps = 0.0f;
+    gantry_cmd_send.x_compliance_scale = 1.0f;
+    gantry_cmd_send.z_ff_enable = 0u;
+    gantry_cmd_send.z_load_state = 0u;
+    gripper_cmd_send.kp = GRIPPER_DEFAULT_KP;
+    gripper_cmd_send.kd = GRIPPER_DEFAULT_KD;
+    gripper_cmd_send.target_torque_nm = 0.0f;
     shoot_cmd_send.shoot_mode = SHOOT_OFF;
     shoot_cmd_send.friction_mode = FRICTION_OFF;
     shoot_cmd_send.load_mode = LOAD_STOP;
     shoot_cmd_send.shoot_rate = 2.0f;
+
+#if HEAVY_ENABLE_AUTO_MOUNT
+    uint8_t manual_key_override = key.w || key.s || key.a || key.d || key.q || key.e || key.r || key.f || key.z || key.x;
+    if (key.ctrl && key.b)
+    {
+        if (!auto_mount_key_trigger_latched && !manual_key_override)
+        {
+            auto_mount_key_trigger_latched = 1u;
+            RobotCMDStartAutoMount();
+        }
+    }
+    else
+    {
+        auto_mount_key_trigger_latched = 0u;
+    }
+    if (AutoMountIsActive() && (manual_key_override || (key.ctrl && key.c)))
+    {
+        AutoMountAbort(AUTO_MOUNT_FAULT_OPERATOR_ABORT);
+    }
+#endif
 
     if (rc_data.mouse.z != 0)
     {
@@ -717,6 +852,8 @@ static void MouseKeySet(void)
     {
     case STAGE_GRAB_CARRY:
         gimbal_cmd_send.gimbal_mode = GIMBAL_OFFLINE;
+        if (AutoMountIsActive() && RunAutoMountStep())
+            break;
         chassis_cmd_send.chassis_mode = key.shift ? CHASSIS_FINE_ALIGN : CHASSIS_DRIVE;
         chassis_cmd_send.vx = vx_cmd;
         chassis_cmd_send.vy = vy_cmd;
@@ -735,9 +872,6 @@ static void MouseKeySet(void)
 
         RequestGripper(key.x, key.z);
         gripper_cmd_send.gripper_mode = gripper_desired_hold_mode;
-        gripper_cmd_send.kp = GRIPPER_DEFAULT_KP;
-        gripper_cmd_send.kd = GRIPPER_DEFAULT_KD;
-        gripper_cmd_send.target_torque_nm = 0.0f;
         break;
 
     case STAGE_REACQUIRE:
@@ -745,6 +879,9 @@ static void MouseKeySet(void)
     {
         chassis_cmd_send.chassis_mode = CHASSIS_STOP_HOLD;
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+
+        if (current_stage == STAGE_CHECK_RELEASE && AutoMountIsActive() && RunAutoMountStep())
+            break;
 
         if (key.q || key.e || key.r || key.f)
         {
@@ -827,10 +964,12 @@ static void MouseKeySet(void)
 
 static uint8_t StageFault(void)
 {
+    uint8_t gantry_moving = (gantry_cmd_send.gantry_mode == GANTRY_MANUAL &&
+                             (gantry_cmd_send.x_vel_aps || gantry_cmd_send.z_vel_aps)) ||
+                            gantry_cmd_send.gantry_mode == GANTRY_AUTO_POS;
     if (gripper_fetch_data.enable_fault || gripper_fetch_data.disable_fault ||
         gantry_fetch_data.sync_fault ||
-        (gantry_cmd_send.gantry_mode == GANTRY_MANUAL &&
-         (gantry_cmd_send.x_vel_aps || gantry_cmd_send.z_vel_aps) &&
+        (gantry_moving &&
          (!gantry_fetch_data.all_online || (HEAVY_ENABLE_GANTRY_SYNC && !gantry_fetch_data.referenced))) ||
         (HEAVY_ENABLE_CHASSIS && !BusHealthy()))
         return 1;
@@ -866,6 +1005,8 @@ static void FilterTransferOutputs(void)
     {
         gantry_cmd_send.gantry_mode = GANTRY_ZERO_FORCE;
         gantry_cmd_send.x_vel_aps = gantry_cmd_send.z_vel_aps = 0.0f;
+        gantry_cmd_send.x_compliance_scale = 1.0f;
+        gantry_cmd_send.z_ff_enable = 0u;
     }
     if (current_stage == STAGE_GRAB_CARRY && DockDetected() && gripper_desired_hold_mode == GRIPPER_OPEN)
         gripper_cmd_send.gripper_mode = gripper_desired_hold_mode = GRIPPER_ZERO_TORQUE;
@@ -889,12 +1030,16 @@ static void FilterTransferOutputs(void)
     }
     if (!opened || !interlock_in.gantry_motion_clear || raw_stowed)
         motion_armed = 0;
-    else if (!gantry_cmd_send.x_vel_aps && !gantry_cmd_send.z_vel_aps)
+    else if (gantry_cmd_send.gantry_mode != GANTRY_AUTO_POS &&
+             !gantry_cmd_send.x_vel_aps && !gantry_cmd_send.z_vel_aps)
         motion_armed = 1;
     if (!motion_armed)
     {
         gantry_cmd_send.gantry_mode = raw_gantry_off ? GANTRY_ZERO_FORCE : GANTRY_HOLD;
         gantry_cmd_send.x_vel_aps = gantry_cmd_send.z_vel_aps = 0.0f;
+        gantry_cmd_send.x_compliance_scale = 1.0f;
+        if (raw_gantry_off)
+            gantry_cmd_send.z_ff_enable = 0u;
     }
 }
 
@@ -954,6 +1099,7 @@ void RobotCMDInit(void)
     gimbal_cmd_send.cam_servo_deg = CAM_SERVO_DEFAULT_ANGLE_DEG;
     robot_state = ROBOT_STOP;
     current_stage = STAGE_GRAB_CARRY;
+    AutoMountInit();
     ApplyCanStagePolicy(current_stage);
 }
 
@@ -1051,4 +1197,28 @@ void RobotCMDRequestStage(Heavy_Stage_e target_stage)
 const Heavy_Interlock_Input_s *RobotCMDGetInterlockInput(void)
 {
     return &interlock_in;
+}
+
+uint8_t RobotCMDStartAutoMount(void)
+{
+    if (!OperatorReady() || !BusHealthy())
+        return 0u;
+    AutoMount_Input_s am_in;
+    FillAutoMountInput(&am_in);
+    return AutoMountStart(&am_in);
+}
+
+void RobotCMDAbortAutoMount(void)
+{
+    AutoMountAbort(AUTO_MOUNT_FAULT_OPERATOR_ABORT);
+}
+
+Heavy_AutoMount_State_e RobotCMDGetAutoMountState(void)
+{
+    return AutoMountGetState();
+}
+
+Heavy_AutoMount_Fault_e RobotCMDGetAutoMountFault(void)
+{
+    return AutoMountGetFault();
 }

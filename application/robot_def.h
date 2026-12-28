@@ -53,8 +53,10 @@
 #define HEAVY_ENABLE_MOUSE_KEY 0     // 暂时关闭: 接入图传键鼠并确认按键映射后改为 1
 #define HEAVY_MOUSE_KEY_VIDEO 0      // 0=遥控器 DBUS 键鼠，1=独立图传 0x0304；都要求 DBUS 安全开关
 #define HEAVY_VIDEO_UART (&huart2)   // 仅在上面两个键鼠开关都开启时注册，需核实板端接线
-#define HEAVY_ENABLE_GANTRY_SYNC 0   // 暂时关闭: 标定双侧方向与回零基准后再开启双驱同步闭环
-#define HEAVY_ENABLE_AUTO_HANDOVER 0 // 暂时关闭: 硬件落座/锁扣/支路采样就绪后再开启自动交接
+#define HEAVY_ENABLE_GANTRY_SYNC 0     // 暂时关闭: 标定双侧方向与回零基准后再开启双驱同步闭环
+#define HEAVY_ENABLE_AUTO_HANDOVER 0   // 暂时关闭: 硬件落座/锁扣/支路采样就绪后再开启自动交接
+#define HEAVY_ENABLE_AUTO_MOUNT 1      // 启用 MuJoCo 验证的 S5 混合柔顺闭环装头状态机(默认待机, 需显式触发)
+#define HEAVY_AUTO_MOUNT_REQUIRE_REF 1 // 1=自动装头要求完成物理回零(实车推荐); 0=仅限台架联调(以上电初值作相对零点)
 
 /* ========================== 硬件 ID 与通道映射 ========================== */
 /* CAN1 固定段: 龙门架 (0x200 / RX 0x201~0x204) */
@@ -106,6 +108,26 @@
 #define GANTRY_Z_MAX_SKEW_DEG 180.0f
 #define GANTRY_REFERENCE_MAX_APS 30.0f // 回零确认时四台转子的静止阈值，需标定
 
+/* 龙门架自动装头运动学、柔顺控制与两档重力前馈 (需实车标定, 当前为 MuJoCo 仿真默认值) */
+#define GANTRY_X_DEG_PER_MM 54.4f        // X 轴转子角与位移换算 (deg/mm, 19:1 配合 ~20mm 半径同步轮估算, 需实车标定)
+#define GANTRY_Z_DEG_PER_MM 54.4f        // Z 轴转子角与位移换算 (deg/mm, 需实车标定)
+#define GANTRY_X_MIN_MM (-160.0f)        // X 轴软件行程下限 (mm, 避让位 -148mm)
+#define GANTRY_X_MAX_MM 280.0f           // X 轴软件行程上限 (mm, 置物台 +237.5mm)
+#define GANTRY_Z_MIN_MM (-25.0f)         // Z 轴软件行程下限 (mm, 允许过行程预压)
+#define GANTRY_Z_MAX_MM 260.0f           // Z 轴软件行程上限 (mm, 搬运位 +185mm)
+#define GANTRY_X_SPEED_MAX_OUT 10000.0f  // X 轴速度环满刚度输出限幅 (C620 指令量纲)
+#define GANTRY_X_SPEED_INT_LIMIT 2000.0f // X 轴速度环满刚度积分限幅
+#define GANTRY_Z_SPEED_MAX_OUT 10000.0f  // Z 轴速度环满刚度输出限幅 (S5 方案 Z 轴全程保持高刚度)
+#define GANTRY_X_POS_KP 4.5f             // X 轴位置外环比例增益 ((mm/s)/mm, 需实车整定)
+#define GANTRY_Z_POS_KP 5.0f             // Z 轴位置外环比例增益 ((mm/s)/mm, 需实车整定)
+#define GANTRY_AUTO_X_MAX_APS 12000.0f   // 自动装头 X 轴安全限速 (deg/s)
+#define GANTRY_AUTO_Z_MAX_APS 7200.0f    // 自动装头 Z 轴安全限速 (deg/s)
+#define GANTRY_X_MIN_COMPLIANCE 0.08f    // X 轴柔顺限流比例安全下限
+#define GANTRY_Z_FF_SIGN (1.0f)          // Z 重力前馈方向符号: +1.0=ZL 正电流向上托举; 实车若反向改 -1.0
+#define GANTRY_Z_FF_EMPTY_CURRENT 1090.0f  // 空载(4.06kg) 单侧 M3508 重力前馈指令 (~1.33A, 需台架空载悬停标定)
+#define GANTRY_Z_FF_LOADED_CURRENT 1520.0f // 满载(+1.60kg 云台) 单侧 M3508 重力前馈指令 (~1.85A, 需带载悬停标定)
+#define GANTRY_Z_FF_MAX_CURRENT 4000.0f    // Z 重力前馈安全幅值上限
+
 /* 夹爪 DM4310 MIT 参数 (实车标定后修改) */
 #define GRIPPER_OPEN_POS_RAD 0.0f
 #define GRIPPER_OPEN_TOLERANCE_RAD 0.05f // 需台架标定
@@ -113,6 +135,67 @@
 #define GRIPPER_DEFAULT_KP 15.0f
 #define GRIPPER_DEFAULT_KD 0.8f
 #define GRIPPER_MAX_TORQUE_NM 4.0f
+
+/* S5 最优装头航点与闭环寻槽/盲插参数 (需实车标定, 当前为 MuJoCo 仿真验证默认值) */
+#define MOUNT_X_STAND_MM 237.5f         // 置物台抓取标称 X 位 (mm)
+#define MOUNT_X_DOCK_MM (-61.5f)        // 底盘 42mm 弹口盲插对正 X 位 (mm)
+#define MOUNT_X_CLEAR_MM (-148.0f)      // 松爪后退让避让 X 位 (mm)
+#define MOUNT_Z_STAND_MM 5.5f           // 置物台凹槽标称 Z 位 (mm, 重力下沉已由空载 FF 补偿)
+#define MOUNT_Z_CARRY_HIGH_MM 185.0f    // 安全搬运净空 Z 位 (mm)
+#define MOUNT_Z_DOCK_MM 1.3f            // 底盘盲插底座标称落座 Z 位 (mm, 重力下沉已由满载 FF 补偿)
+#define MOUNT_Z_OVERPRESS_MM 7.0f       // 对抗 20N Pogo-Pin 的 Z 向下过行程预压深度 (mm)
+#define MOUNT_Z_CLEAR_MM 45.0f          // 退让完成后的停泊高度 Z 位 (mm)
+#define MOUNT_POS_TOL_MM 4.0f           // 自动装头各航点到位判据容差 (mm)
+
+/* S5 DM4310 编码器闭环入槽判据与两阶段夹紧参数 (需实车标定) */
+#define MOUNT_GRIPPER_SOFT_POS_RAD 1.12f    // 一阶段柔顺自定心合爪目标位 (rad)
+#define MOUNT_GRIPPER_SEATED_POS_RAD 1.02f  // 判定双侧凸耳深嵌凹槽的编码器阈值 (rad, 对应仿真 85% 闭合深度)
+#define MOUNT_GRIPPER_STALL_VEL_RAD_S 0.35f // 判定入槽稳态的速度阈值 (rad/s)
+#define MOUNT_GRIPPER_SOFT_KP 7.5f          // 一阶段自定心刚度 (~50%)
+#define MOUNT_GRIPPER_SOFT_KD 0.8f          // 一阶段/寻槽期阻尼
+#define MOUNT_GRIPPER_SOFT_TORQUE_NM 1.2f   // 一阶段柔顺合爪偏置力矩幅值 (Nm, 自动按闭合方向取号)
+#define MOUNT_GRIPPER_SEARCH_KP 6.8f        // 螺旋寻槽期夹爪刚度 (~45%)
+#define MOUNT_GRIPPER_SEARCH_TORQUE_NM 1.0f // 螺旋寻槽期轻柔偏置力矩幅值 (Nm)
+#define MOUNT_GRIPPER_LOCK_KP 18.0f         // 入槽后二阶段满力锁死刚度
+#define MOUNT_GRIPPER_LOCK_KD 1.0f          // 锁死/搬运期阻尼
+#define MOUNT_GRIPPER_LOCK_TORQUE_NM 2.5f   // 入槽后满力锁死偏置力矩幅值 (Nm, <= GRIPPER_MAX_TORQUE_NM)
+#define MOUNT_GRIPPER_DOCK_KP 14.0f         // 漏斗下压插入期夹爪刚度 (~80% 减少过约束)
+#define MOUNT_GRIPPER_DOCK_TORQUE_NM 2.2f   // 漏斗下压插入期偏置力矩幅值 (Nm)
+
+/* S5 X 轴分阶段柔顺比例与 X-Z 螺旋寻槽 / 挂缘微抖参数 */
+#define MOUNT_X_COMPLIANCE_SOFT 0.12f       // 一阶段自定心 X 轴柔顺限流比例 (12%)
+#define MOUNT_X_COMPLIANCE_SEARCH 0.35f     // 螺旋寻槽期 X 轴柔顺限流比例 (35%)
+#define MOUNT_X_COMPLIANCE_LOCK 0.60f       // 锁死过渡期 X 轴限流比例 (60%)
+#define MOUNT_X_COMPLIANCE_DOCK 0.12f       // 漏斗下压插入期 X 轴柔顺限流比例 (12%)
+#define MOUNT_X_COMPLIANCE_OVERPRESS 0.15f  // 过行程预压等待锁扣期 X 轴柔顺限流比例 (15%)
+#define MOUNT_SEARCH_X_AMP_MM 14.0f         // X-Z 螺旋寻槽 X 振幅 (mm)
+#define MOUNT_SEARCH_X_FREQ_HZ 0.90f        // X-Z 螺旋寻槽 X 频率 (Hz)
+#define MOUNT_SEARCH_Z_AMP_MM 10.0f         // X-Z 螺旋寻槽 Z 振幅 (mm)
+#define MOUNT_SEARCH_Z_FREQ_HZ 0.45f        // X-Z 螺旋寻槽 Z 频率 (Hz)
+#define MOUNT_DOCK_DITHER_X_MM 7.0f         // 漏斗挂缘时 X 轴微抖振幅 (mm)
+#define MOUNT_DOCK_DITHER_FREQ_HZ 2.50f     // 漏斗挂缘时 X 轴微抖频率 (Hz)
+#define MOUNT_DOCK_HANGUP_Z_MM 3.0f         // 下压尾段 Z 仍高于底座该高度时触发微抖 (mm)
+
+/* S5 各阶段轨迹时长与安全超时 (ms) */
+#define MOUNT_ALIGN_TIME_MS 500u
+#define MOUNT_EXTEND_TIME_MS 1100u
+#define MOUNT_GRIPPER_RAMP_MS 350u
+#define MOUNT_SOFT_CLAMP_TIME_MS 700u
+#define MOUNT_SEAT_CONFIRM_MS 100u
+#define MOUNT_SEARCH_TIMEOUT_MS 3000u
+#define MOUNT_LOCK_DWELL_MS 350u
+#define MOUNT_LIFT_TIME_MS 1200u
+#define MOUNT_CARRY_TIME_MS 1800u
+#define MOUNT_DESCEND_TIME_MS 1600u
+#define MOUNT_DOCK_DITHER_START_MS 1200u
+#define MOUNT_OVERPRESS_MIN_MS 600u
+#define MOUNT_RETRACT_X_TIME_MS 850u
+#define MOUNT_RETRACT_Z_TIME_MS 750u
+#define MOUNT_MOVE_TIMEOUT_MS 4500u
+#define MOUNT_DOCK_TIMEOUT_MS 4500u
+#define MOUNT_WAIT_LOCK_TIMEOUT_MS 10000u
+#define MOUNT_RELEASE_TIMEOUT_MS 3000u
+#define MOUNT_RC_TRIGGER_HOLD_MS 500u       // 遥控器触发 S5 自动装头长按防误触时长 (ms)
 
 /* 云台俯仰与 42mm 发射参数 */
 #define PITCH_HORIZON_ECD 3412u
@@ -166,7 +249,40 @@ typedef enum
     GANTRY_ZERO_FORCE,    // 失能零输出(通电但清槽)
     GANTRY_HOLD,          // 零速保持
     GANTRY_MANUAL,        // 遥控手动速度控制
+    GANTRY_AUTO_POS,      // S5 自动装头闭环位置控制(Z 高刚度+两档重力前馈, X 动态柔顺限流)
 } gantry_mode_e;
+
+/* S5 混合柔顺闭环自动装头状态机 */
+typedef enum
+{
+    AUTO_MOUNT_IDLE = 0,          // 待机(正常手动模式)
+    AUTO_MOUNT_ALIGN_OPEN,        // 阶段1a: Z 到置物台标称高度 + DM4310 张爪确认
+    AUTO_MOUNT_EXTEND_STAND,      // 阶段1b: X 平滑前伸至置物台标称位
+    AUTO_MOUNT_SOFT_CLAMP,        // 阶段2a: X 柔顺卸荷(12%) + Z 刚性保高 + DM 轻柔合爪自定心
+    AUTO_MOUNT_SPIRAL_SEARCH,     // 阶段2b: 编码器检出卡缘 -> X-Z 螺旋微摆寻槽直到入槽
+    AUTO_MOUNT_FULL_LOCK,         // 阶段2c: 锁定当前实际 X/Z 坐标 + DM 满力锁死确认
+    AUTO_MOUNT_LIFT_OFF,          // 阶段3a: 切满载重力前馈 + Z 平滑抬升至安全搬运高度
+    AUTO_MOUNT_CARRY_TO_DOCK,     // 阶段3b: X 平滑回撤至底盘 42mm 弹口盲插中心
+    AUTO_MOUNT_COMPLIANT_DESCEND, // 阶段4a: X 柔顺浮动(12%) + Z 平滑下压入漏斗(挂缘触发 X 微抖)
+    AUTO_MOUNT_OVERPRESS_LOCK,    // 阶段4b: Z 过行程预压对抗 20N Pogo-Pin + 等硬件落座/锁扣与检查阶段
+    AUTO_MOUNT_RELEASE_OPEN,      // 阶段5a: 仅在 STAGE_CHECK_RELEASE 且 ReleaseAllowed 后松爪确认
+    AUTO_MOUNT_RETRACT_CLEAR,     // 阶段5b: 确认 motion_armed 后 X 退让避让 + Z 抬升至停泊位
+    AUTO_MOUNT_DONE,              // 自动装头完成(待原状态机推进至 STAGE_HANDOVER_CONFIRM)
+    AUTO_MOUNT_FAULT,             // 异常或人工中止(龙门架安全 HOLD, 保持已有抓持不坠落)
+} Heavy_AutoMount_State_e;
+
+/* S5 自动装头中止/故障原因码(供 RTT 日志与调试观测) */
+typedef enum
+{
+    AUTO_MOUNT_FAULT_NONE = 0,
+    AUTO_MOUNT_FAULT_PRECHECK,       // 启动前检未通过(非抓取阶段/底盘未停稳/未回零/电机离线等)
+    AUTO_MOUNT_FAULT_OPERATOR_ABORT, // 操作手拨杆或摇杆主动接管中止
+    AUTO_MOUNT_FAULT_SAFETY_STOP,    // 急停/遥控失联/CAN 异常/阶段故障触发中止
+    AUTO_MOUNT_FAULT_TIMEOUT,        // 运动或松爪阶段超时
+    AUTO_MOUNT_FAULT_SEARCH_TIMEOUT, // 螺旋寻槽超时未检测到 DM4310 编码器入槽
+    AUTO_MOUNT_FAULT_DOCK_TIMEOUT,   // 盲插下压或等待硬件落座锁扣超时
+    AUTO_MOUNT_FAULT_INTERLOCK_LOST, // 检查释放阶段互锁信号丢失
+} Heavy_AutoMount_Fault_e;
 
 /* DM4310 夹爪模式 */
 typedef enum
@@ -250,11 +366,16 @@ typedef struct
 
 typedef struct
 {
-    float x_vel_aps; // X 轴目标转子角速度 (deg/s)
-    float z_vel_aps; // Z 轴目标转子角速度 (deg/s)
+    float x_vel_aps;          // X 轴目标转子角速度 (deg/s, GANTRY_MANUAL 使用)
+    float z_vel_aps;          // Z 轴目标转子角速度 (deg/s, GANTRY_MANUAL 使用)
+    float x_target_mm;        // X 轴目标位移 (mm, GANTRY_AUTO_POS 使用)
+    float z_target_mm;        // Z 轴目标位移 (mm, GANTRY_AUTO_POS 使用)
+    float x_compliance_scale; // X 轴柔顺限流比例 (0~1, <=0 按 1.0 处理)
     gantry_mode_e gantry_mode;
+    uint8_t z_ff_enable;      // Z 轴重力前馈使能 (GANTRY_AUTO_POS 默认开启, 带载 HOLD 亦可置 1)
+    uint8_t z_load_state;     // Z 轴负载档位: 0=空载前馈, 1=满载(带云台)前馈
     uint8_t reference_valid;
-    uint8_t reset_session; // 重新上电时清除旧会话多圈与 PID 历史
+    uint8_t reset_session;    // 重新上电时清除旧会话多圈与 PID 历史
 } Gantry_Ctrl_Cmd_s;
 
 typedef struct
@@ -311,6 +432,10 @@ typedef struct
     uint8_t sync_fault;  // 双侧超差故障
     float x_skew_deg;
     float z_skew_deg;
+    float x_pos_mm;      // 相对零点的双侧平均 X 位移 (mm)
+    float z_pos_mm;      // 相对零点的双侧平均 Z 位移 (mm)
+    float x_vel_aps;     // 双侧平均 X 转速 (deg/s)
+    float z_vel_aps;     // 双侧平均 Z 转速 (deg/s)
 } Gantry_Upload_Data_s;
 
 typedef struct

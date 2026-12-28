@@ -33,4 +33,21 @@ const Heavy_Interlock_Input_s *RobotCMDGetInterlockInput(void);
  */
 void HeavyHardwareInterlockUpdate(Heavy_Interlock_Input_s *in);
 
+/**
+ * @brief 启动 S5 混合柔顺闭环自动装头(仅在 STAGE_GRAB_CARRY 且满足安全前检时生效)
+ * @return 1=启动成功, 0=前检未通过
+ */
+uint8_t RobotCMDStartAutoMount(void);
+
+/**
+ * @brief 安全中止 S5 自动装头并返回手动接管(保留当前抓持状态)
+ */
+void RobotCMDAbortAutoMount(void);
+
+/**
+ * @brief 查询 S5 自动装头当前状态与最近故障/中止原因码
+ */
+Heavy_AutoMount_State_e RobotCMDGetAutoMountState(void);
+Heavy_AutoMount_Fault_e RobotCMDGetAutoMountFault(void);
+
 #endif // !ROBOT_CMD_H
